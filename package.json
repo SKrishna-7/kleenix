@@ -1,0 +1,36 @@
+{
+  "name": "vaultos",
+  "version": "1.0.0",
+  "description": "Kleenix — Commercial Linux File Storage & Real-Time Hardware Telemetry Platform (RAM, GPU, Storage)",
+  "type": "module",
+  "main": "server/index.js",
+  "scripts": {
+    "dev": "node server/index.js",
+    "dev:ui": "vite",
+    "build": "vite build",
+    "start": "node server/index.js",
+    "desktop": "python3 desktop/vaultos_app.py",
+    "install:desktop": "bash desktop/install-desktop.sh",
+    "build:deb": "vite build && bash desktop/build-deb.sh",
+    "generate-license": "node scripts/generate-license.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "archiver": "^7.0.1",
+    "cookie-parser": "^1.4.7",
+    "express": "^5.1.0",
+    "lucide-react": "^0.511.0",
+    "multer": "^2.0.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "recharts": "^2.15.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.7",
+    "@vitejs/plugin-react": "^4.4.1",
+    "tailwindcss": "^4.1.7",
+    "vite": "^6.3.5"
+  }
+}

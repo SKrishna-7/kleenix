@@ -1,0 +1,234 @@
+import React, { useEffect, useState, useCallback } from 'react';
+import {
+  Brain, Cpu, Copy, Trash2, CheckCircle2, AlertTriangle, XCircle, Layers,
+  RefreshCw, Shield, Search, HardDrive,
+} from 'lucide-react';
+import { Card, SectionHeader, Button, Badge, ProgressBar, EmptyState } from '../components/UI.jsx';
+import { apiFetch, formatBytes, formatDateTime, copyToClipboard } from '../lib/api.js';
+
+export default function ModelsPage({ user, onNavigate, toast }) {
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [filter, setFilter] = useState('all'); // all | fits | offload | too_large | dup
+  const [search, setSearch] = useState('');
+  const isAdmin = user?.role === 'admin';
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await apiFetch('/api/innovations/models');
+      setData(res);
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      setLoading(false);
+    }
+  }, [toast]);
+
+  useEffect(() => { load(); }, [load]);
+
+  async function deleteModel(model) {
+    if (model.protected) return;
+    if (!window.confirm(`Permanently delete model weight from disk?\n\n${model.path}\n(${formatBytes(model.sizeBytes)})\n\nThis cannot be undone.`)) return;
+    try {
+      await apiFetch(`/api/system/file?path=${encodeURIComponent(model.path)}`, { method: 'DELETE' });
+      toast(`Deleted ${model.name} — freed ${formatBytes(model.sizeBytes)}`);
+      load();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  const gpu = data?.gpu;
+  const models = (data?.models || []).filter((m) => {
+    if (filter === 'fits' && m.fit.status !== 'fits') return false;
+    if (filter === 'offload' && m.fit.status !== 'offload') return false;
+    if (filter === 'too_large' && m.fit.status !== 'too_large') return false;
+    if (filter === 'dup' && !m.isDuplicate) return false;
+    if (search.trim()) {
+      const q = search.trim().toLowerCase();
+      return m.name.toLowerCase().includes(q) || m.path.toLowerCase().includes(q) || m.format.toLowerCase().includes(q);
+    }
+    return true;
+  });
+
+  return (
+    <div className="space-y-5">
+      <SectionHeader
+        title="AI Model Hub & VRAM Fit Checker"
+        subtitle="Auto-discovers local LLMs, diffusion weights & PyTorch checkpoints and checks whether they fit on your live GPU."
+        actions={
+          <>
+            <Button variant="secondary" icon={HardDrive} onClick={() => onNavigate('system')}>
+              Rescan Disk
+            </Button>
+            <Button variant="primary" icon={RefreshCw} onClick={load}>
+              Refresh
+            </Button>
+          </>
+        }
+      />
+
+      {/* Live GPU VRAM Reference Card */}
+      <Card className="border-violet-200/80 dark:border-violet-500/30 bg-gradient-to-r from-violet-50/60 to-indigo-50/40 dark:from-violet-950/25 dark:to-indigo-950/20">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="w-11 h-11 rounded-xl bg-violet-600 text-white flex items-center justify-center shrink-0">
+              <Cpu className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-sm font-bold text-[var(--text)]">
+                  {gpu ? gpu.name : 'No NVIDIA/DRM GPU Detected'}
+                </span>
+                {gpu && <Badge tone="violet">Live VRAM Budget</Badge>}
+              </div>
+              <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+                {gpu
+                  ? `${gpu.memoryTotalMB} MiB total VRAM (${formatBytes(gpu.memoryTotalBytes)}) • ${gpu.memoryUsedMB} MiB currently in use${gpu.temperatureC != null ? ` • ${gpu.temperatureC}°C` : ''}`
+                  : 'Run a disk scan to inspect local model weights; VRAM fit requires a detected GPU.'}
+              </p>
+            </div>
+          </div>
+
+          {data?.summary && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center shrink-0">
+              <div className="px-3 py-2 rounded-xl bg-[var(--surface)] border border-[var(--border)]">
+                <div className="text-lg font-bold font-mono-num text-[var(--text)]">{data.summary.count}</div>
+                <div className="text-[10px] text-[var(--text-muted)] uppercase">Models</div>
+              </div>
+              <div className="px-3 py-2 rounded-xl bg-[var(--surface)] border border-[var(--border)]">
+                <div className="text-lg font-bold font-mono-num text-emerald-600 dark:text-emerald-400">{data.summary.fitsCount}</div>
+                <div className="text-[10px] text-[var(--text-muted)] uppercase">Fit VRAM</div>
+              </div>
+              <div className="px-3 py-2 rounded-xl bg-[var(--surface)] border border-[var(--border)]">
+                <div className="text-lg font-bold font-mono-num text-amber-600 dark:text-amber-400">{data.summary.offloadCount}</div>
+                <div className="text-[10px] text-[var(--text-muted)] uppercase">Offload</div>
+              </div>
+              <div className="px-3 py-2 rounded-xl bg-[var(--surface)] border border-[var(--border)]">
+                <div className="text-lg font-bold font-mono-num text-violet-600 dark:text-violet-400">{formatBytes(data.summary.totalBytes)}</div>
+                <div className="text-[10px] text-[var(--text-muted)] uppercase">Total Size</div>
+              </div>
+            </div>
+          )}
+        </div>
+      </Card>
+
+      {/* Filter Toolbar */}
+      <Card padding="p-3" className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {[
+            { id: 'all', label: `All (${data?.summary?.count || 0})` },
+            { id: 'fits', label: `Fits VRAM (${data?.summary?.fitsCount || 0})` },
+            { id: 'offload', label: `RAM Offload (${data?.summary?.offloadCount || 0})` },
+            { id: 'too_large', label: `Exceeds VRAM (${data?.summary?.tooLargeCount || 0})` },
+            { id: 'dup', label: `Duplicates (${data?.summary?.duplicateCount || 0})` },
+          ].map((f) => (
+            <button
+              key={f.id}
+              onClick={() => setFilter(f.id)}
+              className={`px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer transition-colors ${
+                filter === f.id ? 'bg-[var(--primary)] text-white' : 'bg-[var(--surface-muted)] text-[var(--text-secondary)] hover:text-[var(--text)]'
+              }`}
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
+        <div className="relative sm:w-64">
+          <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Filter model name or format..."
+            className="input-surface w-full pl-8 pr-3 py-1.5 rounded-lg text-xs"
+          />
+        </div>
+      </Card>
+
+      {/* Models List */}
+      {loading ? (
+        <Card className="py-12 text-center text-sm text-[var(--text-muted)]">Analyzing local AI models against GPU VRAM...</Card>
+      ) : !data?.hasScan ? (
+        <Card>
+          <EmptyState
+            icon={Brain}
+            title="Run a disk scan first"
+            description="Open All System Files and scan your Home or Root folder to auto-discover every local AI model weight."
+            action={<Button variant="primary" onClick={() => onNavigate('system')}>Go to All System Files</Button>}
+          />
+        </Card>
+      ) : models.length === 0 ? (
+        <Card>
+          <EmptyState icon={Brain} title="No matching models found" description="Try clearing your filter or scanning a directory containing .safetensors, .gguf, .pth, or .onnx files." />
+        </Card>
+      ) : (
+        <div className="grid grid-cols-1 gap-3">
+          {models.map((m) => {
+            const FitIcon =
+              m.fit.status === 'fits' ? CheckCircle2 : m.fit.status === 'offload' ? AlertTriangle : XCircle;
+            const vramRatio = gpu?.memoryTotalBytes
+              ? Math.min(100, Math.round((m.fit.estVramBytes / gpu.memoryTotalBytes) * 100))
+              : 0;
+            return (
+              <Card key={m.path} padding="p-4">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <Brain className="w-4 h-4 text-violet-500 shrink-0" />
+                      <span className="text-sm font-semibold text-[var(--text)] break-all">{m.name}</span>
+                      <Badge tone="neutral">{m.format}</Badge>
+                      <Badge tone={m.fit.tone}>
+                        <FitIcon className="w-3 h-3" /> {m.fit.label}
+                      </Badge>
+                      {m.isDuplicate && (
+                        <Badge tone="warning"><Layers className="w-3 h-3" /> Duplicate?</Badge>
+                      )}
+                      {m.protected && (
+                        <Badge tone="neutral"><Shield className="w-3 h-3" /> Protected</Badge>
+                      )}
+                    </div>
+                    <div className="text-[11px] font-mono-num text-[var(--text-muted)] truncate">{m.path}</div>
+                    {gpu && (
+                      <div className="max-w-md pt-1 flex items-center gap-2.5">
+                        <ProgressBar
+                          value={vramRatio}
+                          height="h-1.5"
+                          color={m.fit.status === 'fits' ? '#10b981' : m.fit.status === 'offload' ? '#f59e0b' : '#ef4444'}
+                        />
+                        <span className="text-[10px] font-mono-num text-[var(--text-muted)] shrink-0">
+                          Est. {formatBytes(m.fit.estVramBytes)} VRAM ({Math.round((m.fit.estVramBytes / gpu.memoryTotalBytes) * 100)}%)
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-3 shrink-0">
+                    <div className="text-right">
+                      <div className="text-base font-bold font-mono-num text-[var(--text)]">{formatBytes(m.sizeBytes)}</div>
+                      <div className="text-[10px] text-[var(--text-muted)]">{formatDateTime(m.mtimeMs)}</div>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      icon={Copy}
+                      onClick={() => {
+                        copyToClipboard(m.path);
+                        toast('Model path copied');
+                      }}
+                    >
+                      Copy
+                    </Button>
+                    {isAdmin && !m.protected && (
+                      <Button size="sm" variant="danger" icon={Trash2} onClick={() => deleteModel(m)} />
+                    )}
+                  </div>
+                </div>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

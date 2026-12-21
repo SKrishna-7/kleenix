@@ -1,0 +1,29 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+.master.key
+
+# Local database & runtime data
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Dependencies & build artifacts
+node_modules/
+dist/
+dist-linux/
+*.deb
+*.zip
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
