@@ -15,6 +15,7 @@ data/
 node_modules/
 dist/
 dist-linux/
+target/
 *.deb
 *.zip
 
@@ -27,3 +28,6 @@ __pycache__/
 Thumbs.db
 .vscode/
 .idea/
+
+# Tauri generated schemas
+src-tauri/gen/schemas/

@@ -112,9 +112,18 @@ export default function CleanerPage({ user, telemetry, toast }) {
     setConfirmOpen(false);
     setCleaning(true);
     try {
+      const ids = Array.from(selected);
+      const dry = await apiFetch('/api/cleaner/clean', {
+        method: 'POST',
+        body: { itemIds: ids, dryRun: true },
+      });
+      if ((dry.preview || []).length === 0) {
+        toast('No eligible items passed safety checks.', 'warning');
+        return;
+      }
       const res = await apiFetch('/api/cleaner/clean', {
         method: 'POST',
-        body: { itemIds: Array.from(selected) },
+        body: { itemIds: dry.preview.map((p) => p.id), dryRun: false },
       });
       setLastResult(res);
       if (res.updatedScan) {

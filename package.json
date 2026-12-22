@@ -18,6 +18,7 @@
     "node": ">=22.0.0"
   },
   "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
     "archiver": "^7.0.1",
     "cookie-parser": "^1.4.7",
     "express": "^5.1.0",
@@ -29,6 +30,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.7",
+    "@tauri-apps/cli": "^2.13.1",
     "@vitejs/plugin-react": "^4.4.1",
     "tailwindcss": "^4.1.7",
     "vite": "^6.3.5"

@@ -86,17 +86,24 @@ export default function SystemExplorerPage({ user, telemetry, toast }) {
       if (st.homeDir) setHomeDir(st.homeDir);
       if (st.status === 'running') {
         if (!pollRef.current) {
-          pollRef.current = setInterval(pollStatus, 900);
+          pollRef.current = setInterval(pollStatus, 700);
         }
       } else if (pollRef.current) {
         clearInterval(pollRef.current);
         pollRef.current = null;
+        if (st.status === 'error') {
+          toast(st.note || 'System scan failed.', 'error');
+        } else if (st.status === 'cancelled') {
+          toast('Scan cancelled.', 'warning');
+        } else if (st.status === 'completed') {
+          toast(`Scan finished: ${Number(st.filesScanned || 0).toLocaleString()} files indexed`);
+        }
         loadOverview();
       }
     } catch {
       // ignore
     }
-  }, [loadOverview]);
+  }, [loadOverview, toast]);
 
   useEffect(() => {
     pollStatus();
@@ -189,45 +196,30 @@ export default function SystemExplorerPage({ user, telemetry, toast }) {
     toast('Cancelling scan...', 'warning');
   }
 
-  async function openPreview(file) {
-    const ext = (file.ext || '').toLowerCase();
-    const isText = [
-      '.txt', '.md', '.json', '.js', '.jsx', '.ts', '.tsx', '.py', '.sh', '.conf',
-      '.yaml', '.yml', '.toml', '.ini', '.csv', '.log', '.sql', '.html', '.css', '.xml', '.env', '.service',
-    ].includes(ext) || file.category === 'code' || file.category === 'log';
-
-    setPreview({ file, textContent: null, loading: isText });
-    if (isText) {
-      try {
-        const res = await apiFetch(`/api/system/file/text?path=${encodeURIComponent(file.path)}`);
-        setPreview({ file, textContent: res.content, truncated: res.truncated, loading: false });
-      } catch (err) {
-        setPreview({ file, textContent: `Preview unavailable: ${err.message}`, loading: false });
-      }
-    }
-  }
-
-  async function importToVault(file) {
-    try {
-      const res = await apiFetch('/api/system/file/import', {
-        method: 'POST',
-        body: { filePath: file.path, encrypt: true },
-      });
-      toast(`Imported "${res.name}" into Kleenix (AES-256 encrypted)`);
-    } catch (err) {
-      toast(err.message, 'error');
-    }
+  function openPreview(file) {
+    setPreview({ file });
   }
 
   async function deleteSystemFile(file) {
     if (file.protected) {
-      toast('Protected Linux OS path cannot be deleted.', 'error');
+      toast('Protected path cannot be deleted.', 'error');
       return;
     }
-    if (!window.confirm(`Permanently delete this file from disk?\n\n${file.path}\n(${formatBytes(file.sizeBytes)})\n\nThis CANNOT be undone.`)) return;
+    if (!file.id) {
+      toast('Run a system scan first so this file has a verified ID before moving to Trash.', 'warning');
+      return;
+    }
     try {
-      await apiFetch(`/api/system/file?path=${encodeURIComponent(file.path)}`, { method: 'DELETE' });
-      toast(`Deleted ${file.name} (freed ${formatBytes(file.sizeBytes)})`);
+      const dry = await apiFetch('/api/system/file/trash', {
+        method: 'POST',
+        body: { id: file.id, dryRun: true },
+      });
+      if (!window.confirm(`Move this file to Trash?\n\n${dry.path}\n(${formatBytes(dry.sizeBytes)})\n\nYou can restore it from Trash later.`)) return;
+      const res = await apiFetch('/api/system/file/trash', {
+        method: 'POST',
+        body: { id: file.id, dryRun: false },
+      });
+      toast(`Moved ${file.name} to Trash (reclaimed ${formatBytes(res.bytesFreed)})`);
       if (preview?.file?.path === file.path) setPreview(null);
       if (subTab === 'browse') loadBrowse(browsePath, browseHidden);
       if (subTab === 'files') loadIndexedFiles();
@@ -325,16 +317,35 @@ export default function SystemExplorerPage({ user, telemetry, toast }) {
             <div className="flex items-center justify-between gap-2 text-xs">
               <span className="font-semibold text-[var(--primary-text)] flex items-center gap-2">
                 <span className="w-2 h-2 rounded-full bg-[var(--primary)] animate-ping" />
-                Scanning {scanStatus.rootPath} ...
+                {scanStatus.phase === 'saving'
+                  ? `Saving index (${Number(scanStatus.savedRows || 0).toLocaleString()} / ${Number(scanStatus.filesScanned || 0).toLocaleString()} files)...`
+                  : scanStatus.phase === 'aggregating'
+                    ? `Calculating folder sizes for ${scanStatus.rootPath}...`
+                    : scanStatus.phase === 'cleanup'
+                      ? 'Finalizing and cleaning previous scan index...'
+                      : `Scanning ${scanStatus.rootPath}...`}
               </span>
               <span className="font-mono-num text-[var(--text)]">
                 {scanStatus.filesScanned?.toLocaleString()} files • {scanStatus.dirsScanned?.toLocaleString()} dirs •{' '}
                 <strong>{formatBytes(scanStatus.totalBytes)}</strong>
               </span>
             </div>
-            <ProgressBar value={scanPct || 15} height="h-1.5" />
+            <ProgressBar
+              value={
+                scanStatus.phase === 'saving' && scanStatus.filesScanned
+                  ? Math.min(99, Math.round(((scanStatus.savedRows || 0) / scanStatus.filesScanned) * 100))
+                  : scanStatus.phase === 'cleanup'
+                    ? 99
+                    : scanPct || 15
+              }
+              height="h-1.5"
+            />
             <div className="text-[11px] font-mono-num text-[var(--text-muted)] truncate">
-              {scanStatus.currentPath}
+              {scanStatus.phase === 'saving'
+                ? 'Writing indexed metadata in chunks — UI remains responsive'
+                : scanStatus.phase === 'cleanup'
+                  ? 'Compact & checkpointing SQLite WAL'
+                  : scanStatus.currentPath}
             </div>
           </div>
         )}
@@ -702,14 +713,11 @@ export default function SystemExplorerPage({ user, telemetry, toast }) {
                             <td className="px-4 py-2.5 text-[var(--text-muted)] hidden sm:table-cell">{formatDateTime(f.mtimeMs)}</td>
                             <td className="px-4 py-2.5 text-right" onClick={(e) => e.stopPropagation()}>
                               <div className="inline-flex items-center gap-1">
-                                <button onClick={() => openPreview(f)} className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--primary)] hover:bg-[var(--surface-muted)] cursor-pointer" title="Preview">
+                                <button onClick={() => openPreview(f)} className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--primary)] hover:bg-[var(--surface-muted)] cursor-pointer" title="Details">
                                   <Eye className="w-3.5 h-3.5" />
                                 </button>
-                                <a href={`/api/system/file/content?path=${encodeURIComponent(f.path)}&download=true`} className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-muted)]" title="Download">
-                                  <Download className="w-3.5 h-3.5" />
-                                </a>
-                                {isAdmin && !f.protected && (
-                                  <button onClick={() => deleteSystemFile(f)} className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-red-500 hover:bg-[var(--danger-soft)] cursor-pointer" title="Delete from disk">
+                                {isAdmin && !f.protected && f.id && (
+                                  <button onClick={() => deleteSystemFile(f)} className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-red-500 hover:bg-[var(--danger-soft)] cursor-pointer" title="Move to Trash">
                                     <Trash2 className="w-3.5 h-3.5" />
                                   </button>
                                 )}
@@ -834,11 +842,8 @@ export default function SystemExplorerPage({ user, telemetry, toast }) {
                             <td className="px-4 py-2.5 text-[var(--text-muted)] hidden sm:table-cell">{formatDateTime(f.mtimeMs)}</td>
                             <td className="px-4 py-2.5 text-right" onClick={(e) => e.stopPropagation()}>
                               <div className="inline-flex items-center gap-1">
-                                <a href={`/api/system/file/content?path=${encodeURIComponent(f.path)}&download=true`} className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--text)]" title="Download">
-                                  <Download className="w-3.5 h-3.5" />
-                                </a>
-                                {isAdmin && !f.protected && (
-                                  <button onClick={() => deleteSystemFile(f)} className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-red-500 cursor-pointer" title="Delete">
+                                {isAdmin && !f.protected && f.id && (
+                                  <button onClick={() => deleteSystemFile(f)} className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-red-500 cursor-pointer" title="Move to Trash">
                                     <Trash2 className="w-3.5 h-3.5" />
                                   </button>
                                 )}
@@ -961,16 +966,9 @@ export default function SystemExplorerPage({ user, telemetry, toast }) {
               </button>
             </div>
             <div className="flex-1 overflow-y-auto p-5 space-y-4">
-              <a
-                href={`/api/system/file/content?path=${encodeURIComponent(preview.file.path)}&download=true`}
-                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[var(--primary)] text-white"
-              >
-                <Download className="w-3.5 h-3.5" /> Download File
-              </a>
-
               <Button
                 size="sm"
-                variant="ghost"
+                variant="secondary"
                 icon={Copy}
                 className="w-full"
                 onClick={() => {
@@ -981,31 +979,27 @@ export default function SystemExplorerPage({ user, telemetry, toast }) {
                 Copy Full Path
               </Button>
 
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] overflow-hidden">
-                {preview.file.category === 'image' ? (
-                  <img
-                    src={`/api/system/file/content?path=${encodeURIComponent(preview.file.path)}`}
-                    alt={preview.file.name}
-                    className="w-full max-h-72 object-contain bg-white dark:bg-slate-900 p-2"
-                  />
-                ) : preview.file.category === 'video' ? (
-                  <video src={`/api/system/file/content?path=${encodeURIComponent(preview.file.path)}`} controls className="w-full max-h-72 bg-black" />
-                ) : preview.file.category === 'audio' ? (
-                  <div className="p-4"><audio src={`/api/system/file/content?path=${encodeURIComponent(preview.file.path)}`} controls className="w-full" /></div>
-                ) : preview.loading ? (
-                  <div className="p-6 text-center text-xs text-[var(--text-muted)]">Loading preview...</div>
-                ) : preview.textContent !== null ? (
-                  <pre className="p-3 text-[11px] font-mono-num text-[var(--text)] max-h-80 overflow-auto whitespace-pre-wrap break-words">
-                    {preview.textContent}
-                  </pre>
-                ) : (
-                  <div className="p-6 text-center text-xs text-[var(--text-muted)]">Binary file — download to open locally.</div>
-                )}
+              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-4 space-y-2.5 text-xs">
+                <div className="flex justify-between gap-2">
+                  <span className="text-[var(--text-muted)]">Allocated Size</span>
+                  <span className="font-mono-num font-semibold text-[var(--text)]">{formatBytes(preview.file.sizeBytes)}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-[var(--text-muted)]">Permissions</span>
+                  <span className="font-mono-num text-[var(--text)]">{preview.file.permissions || '—'}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-[var(--text-muted)]">Modified</span>
+                  <span className="font-mono-num text-[var(--text)]">{formatDateTime(preview.file.mtimeMs)}</span>
+                </div>
+                <p className="pt-2 border-t border-[var(--border)] text-[11px] text-[var(--text-muted)]">
+                  For security, Kleenix never reads or displays file contents inside the app.
+                </p>
               </div>
 
-              {isAdmin && !preview.file.protected && (
+              {isAdmin && !preview.file.protected && preview.file.id && (
                 <Button variant="danger" size="sm" icon={Trash2} className="w-full" onClick={() => deleteSystemFile(preview.file)}>
-                  Delete File From Disk
+                  Move File to Trash
                 </Button>
               )}
             </div>

@@ -41,7 +41,7 @@ export default function TelemetryPage({ telemetry, history, connected, user, toa
     try {
       const res = await apiFetch('/api/telemetry/process/kill', {
         method: 'POST',
-        body: { pid: targetProc.pid, signal },
+        body: { pid: targetProc.pid, startTime: targetProc.startTime ?? null, signal },
       });
       toast?.(
         signal === 'KILL'

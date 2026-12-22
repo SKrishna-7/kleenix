@@ -41,9 +41,12 @@ export default function BoostPanel({ isAdmin, toast }) {
   async function runBoost() {
     setRunning(true);
     try {
+      const targets = (data?.candidates || [])
+        .filter((c) => selected.has(c.pid))
+        .map((c) => ({ pid: c.pid, startTime: c.startTime ?? null }));
       const res = await apiFetch('/api/innovations/boost/run', {
         method: 'POST',
-        body: { pids: Array.from(selected) },
+        body: { targets },
       });
       setResult(res);
       setOpen(false);

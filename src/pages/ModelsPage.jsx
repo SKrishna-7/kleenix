@@ -28,11 +28,18 @@ export default function ModelsPage({ user, onNavigate, toast }) {
   useEffect(() => { load(); }, [load]);
 
   async function deleteModel(model) {
-    if (model.protected) return;
-    if (!window.confirm(`Permanently delete model weight from disk?\n\n${model.path}\n(${formatBytes(model.sizeBytes)})\n\nThis cannot be undone.`)) return;
+    if (model.protected || !model.id) return;
     try {
-      await apiFetch(`/api/system/file?path=${encodeURIComponent(model.path)}`, { method: 'DELETE' });
-      toast(`Deleted ${model.name} — freed ${formatBytes(model.sizeBytes)}`);
+      const preview = await apiFetch('/api/innovations/model/trash', {
+        method: 'POST',
+        body: { id: model.id, dryRun: true },
+      });
+      if (!window.confirm(`Move AI model to Trash?\n\n${preview.path}\n(${formatBytes(preview.sizeBytes)})\n\nYou can restore it from your Trash.`)) return;
+      const res = await apiFetch('/api/innovations/model/trash', {
+        method: 'POST',
+        body: { id: model.id, dryRun: false },
+      });
+      toast(`Moved ${model.name} to Trash — reclaimed ${formatBytes(res.bytesFreed)}`);
       load();
     } catch (err) {
       toast(err.message, 'error');

@@ -1,32 +1,152 @@
-export async function apiFetch(url, options = {}) {
-  const headers = { ...(options.headers || {}) };
-  let body = options.body;
-  if (body && typeof body === 'object' && !(body instanceof FormData)) {
-    headers['Content-Type'] = 'application/json';
-    body = JSON.stringify(body);
-  }
-  const resp = await fetch(url, {
-    credentials: 'include',
-    ...options,
-    headers,
-    body,
-  });
+import { invoke } from '@tauri-apps/api/core';
 
-  if (resp.headers.get('content-type')?.includes('application/json')) {
-    const data = await resp.json();
-    if (!resp.ok) {
-      const err = new Error(data.error || `Request failed (${resp.status})`);
-      err.status = resp.status;
-      throw err;
+/**
+ * In-process Tauri IPC adapter replacing all HTTP calls.
+ * Zero open TCP ports, zero raw path deletions, zero file-content reads.
+ */
+export async function apiFetch(rawUrl, options = {}) {
+  const method = String(options.method || 'GET').toUpperCase();
+  const body = options.body && typeof options.body === 'object' ? options.body : {};
+  const parsed = new URL(rawUrl, 'tauri://localhost');
+  const path = parsed.pathname;
+  const q = parsed.searchParams;
+
+  try {
+    // Health & app info / settings
+    if (path === '/api/health') return await invoke('get_health');
+    if (path === '/api/settings' && method === 'GET') return await invoke('get_app_info');
+    if (path === '/api/settings' && method === 'PATCH') return await invoke('save_settings', { settings: body });
+    if (path === '/api/dashboard') return await invoke('get_dashboard');
+
+    // Telemetry & processes
+    if (path === '/api/telemetry/current') return await invoke('get_telemetry_current');
+    if (path === '/api/telemetry/process/kill' && method === 'POST') {
+      return await invoke('kill_user_process', {
+        pid: Number(body.pid),
+        startTime: body.startTime ?? null,
+        signal: body.signal || 'TERM',
+      });
     }
-    return data;
+
+    // System scanner & explorer (ID-only Trash, zero file-content reads)
+    if (path === '/api/system/scan' && method === 'POST') {
+      return await invoke('system_scan_start', {
+        rootPath: body.rootPath || null,
+        includeHidden: Boolean(body.includeHidden),
+        excludePaths: body.excludePaths || [],
+      });
+    }
+    if (path === '/api/system/scan/status') return await invoke('system_scan_status');
+    if (path === '/api/system/scan/cancel' && method === 'POST') return await invoke('system_scan_cancel');
+    if (path === '/api/system/overview') return await invoke('system_overview');
+    if (path === '/api/system/files') {
+      return await invoke('system_files', {
+        search: q.get('search'),
+        category: q.get('category'),
+        ext: q.get('ext'),
+        minSize: q.get('minSize') ? Number(q.get('minSize')) : null,
+        dir: q.get('dir'),
+        sort: q.get('sort'),
+        order: q.get('order'),
+        page: q.get('page') ? Number(q.get('page')) : null,
+        limit: q.get('limit') ? Number(q.get('limit')) : null,
+      });
+    }
+    if (path === '/api/system/dir-sizes') return await invoke('system_dir_sizes', { path: q.get('path') });
+    if (path === '/api/system/browse') {
+      return await invoke('system_browse', {
+        path: q.get('path'),
+        hidden: q.get('hidden') === 'true',
+      });
+    }
+    if (path === '/api/system/file/trash' && method === 'POST') {
+      return await invoke('system_trash_file', {
+        id: Number(body.id),
+        dryRun: Boolean(body.dryRun),
+      });
+    }
+    if (path === '/api/system/duplicates/scan' && method === 'POST') {
+      return await invoke('system_duplicates_scan', {
+        minBytes: body.minBytes ? Number(body.minBytes) : null,
+        maxGroups: body.maxGroups ? Number(body.maxGroups) : null,
+      });
+    }
+
+    // Junk cleaner (ID-only + dry run!)
+    if (path === '/api/cleaner/last') return await invoke('cleaner_last');
+    if (path === '/api/cleaner/scan' && method === 'POST') return await invoke('cleaner_scan');
+    if (path === '/api/cleaner/clean' && method === 'POST') {
+      return await invoke('cleaner_clean', {
+        itemIds: body.itemIds || [],
+        dryRun: Boolean(body.dryRun),
+      });
+    }
+
+    // Innovations
+    if (path === '/api/innovations/models') return await invoke('models_list');
+    if (path === '/api/innovations/model/trash' && method === 'POST') {
+      return await invoke('model_trash', {
+        id: String(body.id),
+        dryRun: Boolean(body.dryRun),
+      });
+    }
+    if (path === '/api/innovations/time-machine') return await invoke('time_machine_get');
+    if (path === '/api/innovations/time-machine/snapshot' && method === 'POST') {
+      return await invoke('time_machine_snapshot');
+    }
+    if (path === '/api/innovations/graveyard/last') return await invoke('graveyard_last');
+    if (path === '/api/innovations/graveyard/scan' && method === 'POST') return await invoke('graveyard_scan');
+    if (path === '/api/innovations/graveyard/clean' && method === 'POST') {
+      return await invoke('graveyard_clean', {
+        artifactIds: body.artifactIds || [],
+        dryRun: Boolean(body.dryRun),
+      });
+    }
+    if (path === '/api/innovations/boost') {
+      return await invoke('boost_candidates', { mode: q.get('mode') || 'ai' });
+    }
+    if (path === '/api/innovations/boost/run' && method === 'POST') {
+      return await invoke('boost_run', { targets: body.targets || [] });
+    }
+    if (path === '/api/innovations/health') return await invoke('get_health_score');
+    if (path === '/api/innovations/search') {
+      return await invoke('quick_search', { query: q.get('q') || '' });
+    }
+
+    // Local alerts (no webhooks)
+    if (path === '/api/alerts') return await invoke('alerts_list');
+    const ackMatch = path.match(/^\/api\/alerts\/([^/]+)\/ack$/);
+    if (ackMatch && method === 'POST') return await invoke('alert_ack', { id: ackMatch[1] });
+    const resMatch = path.match(/^\/api\/alerts\/([^/]+)\/resolve$/);
+    if (resMatch && method === 'POST') return await invoke('alert_resolve', { id: resMatch[1] });
+    if (path === '/api/alert-rules' && method === 'POST') return await invoke('alert_rule_create', { rule: body });
+    const ruleMatch = path.match(/^\/api\/alert-rules\/([^/]+)$/);
+    if (ruleMatch && method === 'PATCH') {
+      return await invoke('alert_rule_toggle', { id: ruleMatch[1], enabled: Boolean(body.enabled) });
+    }
+    if (ruleMatch && method === 'DELETE') return await invoke('alert_rule_delete', { id: ruleMatch[1] });
+
+    // Local deletion logs
+    if (path === '/api/audit') {
+      return await invoke('deletion_logs_list', {
+        search: q.get('search'),
+        limit: q.get('limit') ? Number(q.get('limit')) : null,
+      });
+    }
+
+    // Optional read-only update check
+    if (path === '/api/app/update') {
+      return await invoke('app_check_update', { force: q.get('force') === 'true' });
+    }
+
+    throw new Error(`Unsupported IPC route: ${method} ${path}`);
+  } catch (err) {
+    throw new Error(typeof err === 'string' ? err : err?.message || 'Operation failed');
   }
-  if (!resp.ok) {
-    const err = new Error(`Request failed (${resp.status})`);
-    err.status = resp.status;
-    throw err;
-  }
-  return resp;
+}
+
+export function openExternal(url) {
+  return invoke('open_external_url', { url }).catch(() => {});
 }
 
 export function formatBytes(bytes, decimals = 1) {
@@ -94,4 +214,3 @@ export async function copyToClipboard(text) {
     return true;
   }
 }
-

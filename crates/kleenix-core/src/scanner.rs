@@ -1,0 +1,1371 @@
+use crate::db::Database;
+use crate::error::{AppError, AppResult};
+use crate::safety::{
+    allocated_bytes, is_safe_readable_path, DeleteMode, FileIdentity, SafetyPolicy,
+};
+use chrono::Utc;
+use jwalk::WalkDir;
+use rayon::prelude::*;
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, UNIX_EPOCH};
+use uuid::Uuid;
+
+const VIRTUAL_EXCLUDES: &[&str] = &["/proc", "/sys", "/dev", "/run", "/snap", "/lost+found"];
+const MAX_FILES_PER_SCAN: usize = 1_000_000;
+
+pub fn classify_category(ext: &str) -> &'static str {
+    match ext.to_lowercase().as_str() {
+        ".gguf" | ".safetensors" | ".ckpt" | ".pt" | ".pth" | ".onnx" | ".bin" | ".pkl" | ".h5"
+        | ".parquet" | ".arrow" | ".weights" => "model",
+        ".db" | ".sqlite" | ".sqlite3" | ".mdb" | ".dump" | ".bak" => "database",
+        ".log" | ".out" | ".journal" => "log",
+        ".png" | ".jpg" | ".jpeg" | ".webp" | ".gif" | ".svg" | ".bmp" | ".ico" | ".avif"
+        | ".tiff" | ".heic" => "image",
+        ".mp4" | ".mkv" | ".avi" | ".mov" | ".webm" | ".flv" | ".m4v" => "video",
+        ".mp3" | ".wav" | ".flac" | ".ogg" | ".m4a" | ".aac" | ".opus" => "audio",
+        ".zip" | ".tar" | ".gz" | ".xz" | ".bz2" | ".7z" | ".rar" | ".iso" | ".deb" | ".rpm"
+        | ".appimage" => "archive",
+        ".pdf" | ".doc" | ".docx" | ".xls" | ".xlsx" | ".ppt" | ".pptx" | ".odt" | ".csv"
+        | ".md" | ".txt" => "document",
+        ".js" | ".jsx" | ".ts" | ".tsx" | ".py" | ".rs" | ".go" | ".c" | ".cpp" | ".h"
+        | ".java" | ".json" | ".yaml" | ".yml" | ".toml" | ".sh" | ".html" | ".css" | ".xml" => {
+            "code"
+        }
+        _ => "other",
+    }
+}
+
+fn format_mode(mode: u32) -> String {
+    if mode == 0 {
+        "—".to_string()
+    } else {
+        format!("{:04o}", mode & 0o777)
+    }
+}
+
+type ScanCompleteHook = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone)]
+pub struct SystemScanner {
+    db: Database,
+    policy: SafetyPolicy,
+    active: Arc<Mutex<Option<Value>>>,
+    cancelled: Arc<AtomicBool>,
+    on_complete: Arc<Mutex<Option<ScanCompleteHook>>>,
+}
+
+impl SystemScanner {
+    pub fn new(db: Database, policy: SafetyPolicy) -> Self {
+        Self {
+            db,
+            policy,
+            active: Arc::new(Mutex::new(None)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            on_complete: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn set_on_complete(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut g) = self.on_complete.lock() {
+            *g = Some(cb);
+        }
+    }
+
+    pub fn status(&self) -> Value {
+        self.active
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| json!({ "status": "idle" }))
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn latest_completed_scan(&self) -> Option<Value> {
+        self.db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT id, root_path, status, files_scanned, dirs_scanned, total_bytes, error_count,
+                            started_at, completed_at, elapsed_ms, truncated, note
+                     FROM sys_scans WHERE status = 'completed' ORDER BY completed_at DESC LIMIT 1",
+                    [],
+                    |r| {
+                        Ok(json!({
+                            "id": r.get::<_, String>(0)?,
+                            "root_path": r.get::<_, String>(1)?,
+                            "status": r.get::<_, String>(2)?,
+                            "files_scanned": r.get::<_, i64>(3)?,
+                            "dirs_scanned": r.get::<_, i64>(4)?,
+                            "total_bytes": r.get::<_, i64>(5)?,
+                            "error_count": r.get::<_, i64>(6)?,
+                            "started_at": r.get::<_, String>(7)?,
+                            "completed_at": r.get::<_, Option<String>>(8)?,
+                            "elapsed_ms": r.get::<_, i64>(9)?,
+                            "truncated": r.get::<_, i64>(10)? != 0,
+                            "note": r.get::<_, String>(11)?,
+                        }))
+                    },
+                )
+                .optional()
+            })
+            .ok()
+            .flatten()
+    }
+
+    pub fn start_scan(
+        &self,
+        raw_root: &str,
+        include_hidden: bool,
+        exclude_paths: Vec<String>,
+    ) -> AppResult<Value> {
+        if let Ok(g) = self.active.lock() {
+            if let Some(a) = g.as_ref() {
+                if a.get("status").and_then(Value::as_str) == Some("running") {
+                    return Err(AppError::InvalidInput(
+                        "A system scan is already running.".to_string(),
+                    ));
+                }
+            }
+        }
+
+        let root_path = PathBuf::from(raw_root)
+            .canonicalize()
+            .map_err(|e| AppError::InvalidInput(format!("Invalid root path: {e}")))?;
+        let root_meta = fs::symlink_metadata(&root_path)?;
+        let root_dev = root_meta.dev();
+        let root_str = root_path.to_string_lossy().to_string();
+        let scan_id = Uuid::new_v4().to_string();
+        let started_at = Utc::now().to_rfc3339();
+
+        self.cancelled.store(false, Ordering::SeqCst);
+        let initial = json!({
+            "id": scan_id,
+            "rootPath": root_str,
+            "status": "running",
+            "phase": "walking",
+            "filesScanned": 0,
+            "dirsScanned": 0,
+            "savedRows": 0,
+            "totalBytes": 0,
+            "errorCount": 0,
+            "elapsedMs": 0,
+            "truncated": false,
+            "currentPath": root_str,
+        });
+        if let Ok(mut g) = self.active.lock() {
+            *g = Some(initial.clone());
+        }
+
+        if let Err(err) = self.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO sys_scans (id, root_path, status, started_at) VALUES (?, ?, 'running', ?)",
+                params![scan_id, root_str, started_at],
+            )
+        }) {
+            tracing::error!(scan_id = %scan_id, error = %err, "failed to record scan start row");
+        }
+        tracing::info!(scan_id = %scan_id, root = %root_str, include_hidden = include_hidden, "starting system scan");
+
+        let scanner = self.clone();
+        let excludes: HashSet<String> = exclude_paths.into_iter().collect();
+        std::thread::spawn(move || {
+            scanner.run_scan_parallel(scan_id, root_path, root_dev, include_hidden, excludes);
+        });
+
+        Ok(initial)
+    }
+
+    fn run_scan_parallel(
+        &self,
+        scan_id: String,
+        root_path: PathBuf,
+        root_dev: u64,
+        include_hidden: bool,
+        excludes: HashSet<String>,
+    ) {
+        let start = Instant::now();
+        let root_str = root_path.to_string_lossy().to_string();
+        let root_clone = root_path.clone();
+
+        struct FileRec {
+            path: String,
+            parent_dir: String,
+            name: String,
+            ext: String,
+            category: &'static str,
+            size_bytes: i64,
+            alloc_bytes: i64,
+            mtime_ms: i64,
+            uid: i64,
+            mode: i64,
+            dev: i64,
+            ino: i64,
+        }
+
+        #[derive(Default)]
+        struct DirAgg {
+            parent_dir: String,
+            name: String,
+            own_bytes: i64,
+            total_bytes: i64,
+            file_count: i64,
+            dir_count: i64,
+        }
+
+        let mut files: Vec<FileRec> = Vec::with_capacity(16_384);
+        let mut dirs: HashMap<String, DirAgg> = HashMap::new();
+        let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+
+        dirs.insert(
+            root_str.clone(),
+            DirAgg {
+                parent_dir: root_path
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                name: root_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "/".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let mut total_bytes: i64 = 0;
+        let mut dirs_scanned: i64 = 1;
+        let mut error_count: i64 = 0;
+        let mut truncated = false;
+        let mut skipped_cross_mount: u64 = 0;
+        let is_scanning_root = root_path == Path::new("/");
+
+        let walker = WalkDir::new(&root_path)
+            .skip_hidden(!include_hidden)
+            .follow_links(false)
+            .process_read_dir(move |depth, _path, _state, children| {
+                children.retain(|res| {
+                    let Ok(entry) = res else { return true };
+                    if !entry.file_type.is_dir() {
+                        return true;
+                    }
+                    let full = entry.path();
+                    let s = full.to_string_lossy();
+                    if VIRTUAL_EXCLUDES.contains(&s.as_ref()) {
+                        return false;
+                    }
+                    if s == "/var/lib/docker/overlay2" || s == "/var/lib/containerd" {
+                        return false;
+                    }
+                    if excludes
+                        .iter()
+                        .any(|ex| s.as_ref() == ex || s.starts_with(&format!("{ex}/")))
+                    {
+                        return false;
+                    }
+                    if !include_hidden
+                        && full != root_clone
+                        && entry.file_name.to_string_lossy().starts_with('.')
+                    {
+                        return false;
+                    }
+                    true
+                });
+                if depth == Some(0) && root_clone == Path::new("/") {
+                    children.sort_by_key(|res| {
+                        let name = res
+                            .as_ref()
+                            .ok()
+                            .map(|e| e.file_name.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        match name.as_str() {
+                            "home" => 0,
+                            "opt" => 1,
+                            "var" => 2,
+                            "usr" => 3,
+                            _ => 4,
+                        }
+                    });
+                }
+            });
+
+        for entry_res in walker {
+            if self.cancelled.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(entry) = entry_res else {
+                error_count += 1;
+                continue;
+            };
+            if entry.file_type.is_symlink() {
+                continue;
+            }
+            let p = entry.path();
+            let p_str = p.to_string_lossy().to_string();
+
+            if entry.file_type.is_dir() {
+                if !is_scanning_root {
+                    if let Ok(m) = entry.metadata() {
+                        if m.dev() != root_dev {
+                            skipped_cross_mount += 1;
+                            continue;
+                        }
+                    }
+                }
+                if p_str != root_str {
+                    let parent = p
+                        .parent()
+                        .map(|pp| pp.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "/".to_string());
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| p_str.clone());
+                    dirs.entry(p_str.clone()).or_insert_with(|| DirAgg {
+                        parent_dir: parent.clone(),
+                        name,
+                        ..Default::default()
+                    });
+                    if let Some(pd) = dirs.get_mut(&parent) {
+                        pd.dir_count += 1;
+                    }
+                    dirs_scanned += 1;
+                }
+                continue;
+            }
+            if !entry.file_type.is_file() {
+                continue;
+            }
+            if files.len() >= MAX_FILES_PER_SCAN {
+                truncated = true;
+                break;
+            }
+
+            let Ok(meta) = entry.metadata() else {
+                error_count += 1;
+                continue;
+            };
+            if !is_scanning_root && meta.dev() != root_dev {
+                skipped_cross_mount += 1;
+                continue;
+            }
+
+            // Hard-link deduplication: count allocated space once per (dev, ino)
+            let is_first_link = seen_inodes.insert((meta.dev(), meta.ino()));
+            let alloc = if is_first_link {
+                allocated_bytes(meta.blocks() as i64, meta.size() as i64) as i64
+            } else {
+                0
+            };
+            let size = meta.len() as i64;
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let parent = p
+                .parent()
+                .map(|pp| pp.to_string_lossy().to_string())
+                .unwrap_or_else(|| "/".to_string());
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let ext = p
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+                .unwrap_or_default();
+            let category = classify_category(&ext);
+
+            total_bytes += alloc;
+            if let Some(d) = dirs.get_mut(&parent) {
+                d.own_bytes += alloc;
+                d.total_bytes += alloc;
+                d.file_count += 1;
+            }
+
+            files.push(FileRec {
+                path: p_str,
+                parent_dir: parent,
+                name,
+                ext,
+                category,
+                size_bytes: size,
+                alloc_bytes: alloc,
+                mtime_ms,
+                uid: meta.uid() as i64,
+                mode: meta.mode() as i64,
+                dev: meta.dev() as i64,
+                ino: meta.ino() as i64,
+            });
+
+            if files.len().is_multiple_of(5000) {
+                if let Ok(mut g) = self.active.lock() {
+                    if let Some(a) = g.as_mut().and_then(Value::as_object_mut) {
+                        a.insert("filesScanned".to_string(), json!(files.len()));
+                        a.insert("dirsScanned".to_string(), json!(dirs_scanned));
+                        a.insert("totalBytes".to_string(), json!(total_bytes));
+                        a.insert(
+                            "elapsedMs".to_string(),
+                            json!(start.elapsed().as_millis() as u64),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Propagate allocated directory sizes bottom-up (no panicking indexing)
+        if let Ok(mut g) = self.active.lock() {
+            if let Some(a) = g.as_mut().and_then(Value::as_object_mut) {
+                a.insert("phase".to_string(), json!("aggregating"));
+                a.insert("filesScanned".to_string(), json!(files.len()));
+                a.insert("dirsScanned".to_string(), json!(dirs_scanned));
+                a.insert("totalBytes".to_string(), json!(total_bytes));
+                a.insert(
+                    "elapsedMs".to_string(),
+                    json!(start.elapsed().as_millis() as u64),
+                );
+            }
+        }
+        let walk_ms = start.elapsed().as_millis() as i64;
+        tracing::info!(
+            scan_id = %scan_id,
+            files = files.len(),
+            dirs = dirs_scanned,
+            bytes = total_bytes,
+            truncated = truncated,
+            walk_ms = walk_ms,
+            "system scan walk complete; aggregating and saving"
+        );
+
+        let mut dir_keys: Vec<String> = dirs.keys().cloned().collect();
+        dir_keys.sort_by_key(|k| std::cmp::Reverse(k.matches('/').count()));
+        for key in dir_keys {
+            if key == root_str {
+                continue;
+            }
+            let Some((parent, tbytes, fcount, dcount)) = dirs.get(&key).map(|d| {
+                (
+                    d.parent_dir.clone(),
+                    d.total_bytes,
+                    d.file_count,
+                    d.dir_count,
+                )
+            }) else {
+                continue;
+            };
+            if let Some(pd) = dirs.get_mut(&parent) {
+                pd.total_bytes = pd.total_bytes.saturating_add(tbytes);
+                pd.file_count = pd.file_count.saturating_add(fcount);
+                pd.dir_count = pd.dir_count.saturating_add(dcount);
+            }
+        }
+
+        let files_scanned = files.len() as i64;
+        let mut note_parts = Vec::new();
+        if truncated {
+            note_parts.push(format!(
+                "Partial scan: stopped at {MAX_FILES_PER_SCAN} file cap"
+            ));
+        }
+        if error_count > 0 {
+            note_parts.push(format!("{error_count} unreadable paths skipped"));
+        }
+        if skipped_cross_mount > 0 {
+            note_parts.push(format!("{skipped_cross_mount} cross-mount entries skipped"));
+        }
+        let note = note_parts.join(" • ");
+
+        if let Ok(mut g) = self.active.lock() {
+            if let Some(a) = g.as_mut().and_then(Value::as_object_mut) {
+                a.insert("phase".to_string(), json!("saving"));
+                a.insert("savedRows".to_string(), json!(0));
+            }
+        }
+
+        const SAVE_CHUNK: usize = 25_000;
+        const DELETE_CHUNK: usize = 50_000;
+        let mut cancelled_during_save = self.cancelled.load(Ordering::SeqCst);
+
+        let persist_res: AppResult<()> = (|| {
+            let mut conn = self.db.open_writer()?;
+
+            if !cancelled_during_save {
+                let mut saved: usize = 0;
+                for chunk in files.chunks(SAVE_CHUNK) {
+                    if self.cancelled.load(Ordering::SeqCst) {
+                        cancelled_during_save = true;
+                        break;
+                    }
+                    let tx = conn.transaction()?;
+                    {
+                        let mut fstmt = tx.prepare(
+                            "INSERT INTO sys_files (scan_id, path, parent_dir, name, ext, category, size_bytes, allocated_bytes, mtime_ms, uid, mode, dev, ino)
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        )?;
+                        for f in chunk {
+                            fstmt.execute(params![
+                                scan_id,
+                                f.path,
+                                f.parent_dir,
+                                f.name,
+                                f.ext,
+                                f.category,
+                                f.size_bytes,
+                                f.alloc_bytes,
+                                f.mtime_ms,
+                                f.uid,
+                                f.mode,
+                                f.dev,
+                                f.ino
+                            ])?;
+                        }
+                    }
+                    tx.commit()?;
+                    saved += chunk.len();
+                    if let Ok(mut g) = self.active.lock() {
+                        if let Some(a) = g.as_mut().and_then(Value::as_object_mut) {
+                            a.insert("savedRows".to_string(), json!(saved));
+                            a.insert(
+                                "elapsedMs".to_string(),
+                                json!(start.elapsed().as_millis() as u64),
+                            );
+                        }
+                    }
+                }
+            }
+
+            if !cancelled_during_save {
+                let dir_entries: Vec<(&String, &DirAgg)> = dirs.iter().collect();
+                for chunk in dir_entries.chunks(SAVE_CHUNK) {
+                    if self.cancelled.load(Ordering::SeqCst) {
+                        cancelled_during_save = true;
+                        break;
+                    }
+                    let tx = conn.transaction()?;
+                    {
+                        let mut dstmt = tx.prepare(
+                            "INSERT OR REPLACE INTO sys_dirs (scan_id, path, parent_dir, name, own_bytes, total_bytes, file_count, dir_count)
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        )?;
+                        for (path, d) in chunk {
+                            dstmt.execute(params![
+                                scan_id,
+                                path,
+                                d.parent_dir,
+                                d.name,
+                                d.own_bytes,
+                                d.total_bytes,
+                                d.file_count,
+                                d.dir_count
+                            ])?;
+                        }
+                    }
+                    tx.commit()?;
+                }
+            }
+
+            if cancelled_during_save {
+                let completed_at = Utc::now().to_rfc3339();
+                let elapsed_ms = start.elapsed().as_millis() as i64;
+                loop {
+                    let deleted = conn.execute(
+                        "DELETE FROM sys_files WHERE id IN (SELECT id FROM sys_files WHERE scan_id = ? LIMIT ?)",
+                        params![scan_id, DELETE_CHUNK as i64],
+                    )?;
+                    if deleted == 0 {
+                        break;
+                    }
+                }
+                conn.execute("DELETE FROM sys_dirs WHERE scan_id = ?", params![scan_id])?;
+                conn.execute(
+                    "UPDATE sys_scans SET status = 'cancelled', files_scanned = ?, dirs_scanned = ?, total_bytes = ?,
+                            error_count = ?, completed_at = ?, elapsed_ms = ?, truncated = ?, note = 'Scan cancelled by user'
+                     WHERE id = ?",
+                    params![
+                        files_scanned, dirs_scanned, total_bytes,
+                        error_count, completed_at, elapsed_ms, i64::from(truncated), scan_id
+                    ],
+                )?;
+                return Ok(());
+            }
+
+            let completed_at = Utc::now().to_rfc3339();
+            let elapsed_ms = start.elapsed().as_millis() as i64;
+            conn.execute(
+                "UPDATE sys_scans SET status = 'completed', files_scanned = ?, dirs_scanned = ?, total_bytes = ?,
+                        error_count = ?, completed_at = ?, elapsed_ms = ?, truncated = ?, note = ?
+                 WHERE id = ?",
+                params![
+                    files_scanned, dirs_scanned, total_bytes,
+                    error_count, completed_at, elapsed_ms, i64::from(truncated), note, scan_id
+                ],
+            )?;
+
+            // Keep only the latest completed scan in sys_files/sys_dirs (Time Machine history
+            // lives in disk_snapshots) so the SQLite DB stays compact and fast.
+            if let Ok(mut g) = self.active.lock() {
+                if let Some(a) = g.as_mut().and_then(Value::as_object_mut) {
+                    a.insert("phase".to_string(), json!("cleanup"));
+                }
+            }
+            let old_ids: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM sys_scans WHERE id != ? ORDER BY started_at DESC LIMIT 100",
+                )?;
+                let res = stmt
+                    .query_map(params![scan_id], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                res
+            };
+            for oid in old_ids {
+                loop {
+                    let deleted = conn.execute(
+                        "DELETE FROM sys_files WHERE id IN (SELECT id FROM sys_files WHERE scan_id = ? LIMIT ?)",
+                        params![oid, DELETE_CHUNK as i64],
+                    )?;
+                    if deleted == 0 {
+                        break;
+                    }
+                }
+                conn.execute("DELETE FROM sys_dirs WHERE scan_id = ?", params![oid])?;
+                conn.execute("DELETE FROM sys_scans WHERE id = ?", params![oid])?;
+            }
+
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            Ok(())
+        })();
+
+        let elapsed_ms = start.elapsed().as_millis() as i64;
+        let final_status = if cancelled_during_save {
+            "cancelled"
+        } else {
+            "completed"
+        };
+        let (reported_status, reported_note) = match persist_res {
+            Ok(()) => (final_status.to_string(), note),
+            Err(err) => {
+                tracing::error!(scan_id = %scan_id, error = %err, "failed to persist scan results");
+                let err_note = format!("Failed to save scan results: {err}");
+                let _ = self.db.with_conn(|c| {
+                    c.execute(
+                        "UPDATE sys_scans SET status = 'error', completed_at = ?, elapsed_ms = ?, note = ? WHERE id = ?",
+                        params![Utc::now().to_rfc3339(), elapsed_ms, err_note, scan_id],
+                    )
+                });
+                ("error".to_string(), err_note)
+            }
+        };
+
+        tracing::info!(
+            scan_id = %scan_id,
+            status = %reported_status,
+            files = files_scanned,
+            bytes = total_bytes,
+            truncated = truncated,
+            walk_ms = walk_ms,
+            elapsed_ms = elapsed_ms,
+            "system scan finished"
+        );
+
+        if let Ok(mut g) = self.active.lock() {
+            *g = Some(json!({
+                "id": scan_id,
+                "rootPath": root_str,
+                "status": reported_status,
+                "phase": "done",
+                "filesScanned": files_scanned,
+                "dirsScanned": dirs_scanned,
+                "savedRows": if reported_status == "completed" { files_scanned } else { 0 },
+                "totalBytes": total_bytes,
+                "errorCount": error_count,
+                "elapsedMs": elapsed_ms,
+                "truncated": truncated,
+                "currentPath": "",
+                "note": reported_note,
+            }));
+        }
+
+        if reported_status == "completed" {
+            let cb = self.on_complete.lock().ok().and_then(|g| g.clone());
+            if let Some(f) = cb {
+                f();
+            }
+        }
+    }
+
+    /// Safely moves a scanned file to Trash **by scan record ID** (never accepts raw paths).
+    pub fn trash_file_by_id(&self, file_id: i64, dry_run: bool) -> AppResult<Value> {
+        let row: Option<(String, i64, i64, i64)> = self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT path, allocated_bytes, dev, ino FROM sys_files WHERE id = ?",
+                params![file_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+        })?;
+        let Some((path_str, alloc_bytes, dev, ino)) = row else {
+            return Err(AppError::UnknownItemId);
+        };
+        let path = Path::new(&path_str);
+        self.policy.validate_target(path)?;
+
+        if dry_run {
+            return Ok(json!({
+                "dryRun": true,
+                "id": file_id,
+                "path": path_str,
+                "sizeBytes": alloc_bytes.max(0),
+                "mode": "trash",
+            }));
+        }
+
+        let expected = if dev > 0 && ino > 0 {
+            Some(FileIdentity {
+                dev: dev as u64,
+                ino: ino as u64,
+                is_dir: false,
+            })
+        } else {
+            None
+        };
+        let id_str = file_id.to_string();
+        match self
+            .policy
+            .safe_delete(path, expected, DeleteMode::Trash, false)
+        {
+            Ok(outcome) => {
+                let _ = self.db.with_conn(|c| {
+                    c.execute("DELETE FROM sys_files WHERE id = ?", params![file_id])
+                });
+                self.db.log_deletion(
+                    "system.trash",
+                    Some(&id_str),
+                    &outcome.path,
+                    alloc_bytes.max(0) as u64,
+                    outcome.bytes_freed,
+                    "trash",
+                    "ok",
+                    None,
+                );
+                Ok(json!({
+                    "ok": true,
+                    "id": file_id,
+                    "path": outcome.path,
+                    "bytesFreed": outcome.bytes_freed,
+                    "mode": "trash",
+                }))
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.db.log_deletion(
+                    "system.trash",
+                    Some(&id_str),
+                    &path_str,
+                    alloc_bytes.max(0) as u64,
+                    0,
+                    "trash",
+                    "error",
+                    Some(&msg),
+                );
+                Err(e)
+            }
+        }
+    }
+
+    pub fn overview(&self) -> Value {
+        let Some(scan) = self.latest_completed_scan() else {
+            return json!({ "hasScan": false, "scan": Value::Null, "status": self.status() });
+        };
+        let scan_id = scan["id"].as_str().unwrap_or("");
+        let root_path = scan["root_path"].as_str().unwrap_or("/");
+
+        let by_category = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT category, COUNT(*), COALESCE(SUM(allocated_bytes), 0)
+                     FROM sys_files WHERE scan_id = ? GROUP BY category ORDER BY 3 DESC",
+                )?;
+                let rows = stmt
+                    .query_map(params![scan_id], |r| {
+                        Ok(json!({ "category": r.get::<_, String>(0)?, "count": r.get::<_, i64>(1)?, "bytes": r.get::<_, i64>(2)? }))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap_or_default();
+
+        let top_files = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, path, parent_dir, name, ext, category, size_bytes, allocated_bytes, mtime_ms, mode
+                     FROM sys_files WHERE scan_id = ? ORDER BY allocated_bytes DESC LIMIT 20",
+                )?;
+                let rows = stmt
+                    .query_map(params![scan_id], |r| {
+                        let path: String = r.get(1)?;
+                        let mode: i64 = r.get(9)?;
+                        Ok(json!({
+                            "id": r.get::<_, i64>(0)?,
+                            "path": path,
+                            "parentDir": r.get::<_, String>(2)?,
+                            "name": r.get::<_, String>(3)?,
+                            "ext": r.get::<_, String>(4)?,
+                            "category": r.get::<_, String>(5)?,
+                            "sizeBytes": r.get::<_, i64>(7)?.max(r.get::<_, i64>(6)?),
+                            "mtimeMs": r.get::<_, i64>(8)?,
+                            "protected": self.policy.validate_target(Path::new(&path)).is_err(),
+                            "permissions": format_mode(mode as u32),
+                        }))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap_or_default();
+
+        let top_dirs = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT path, parent_dir, name, own_bytes, total_bytes, file_count, dir_count
+                     FROM sys_dirs WHERE scan_id = ? AND parent_dir = ? ORDER BY total_bytes DESC LIMIT 25",
+                )?;
+                let rows = stmt
+                    .query_map(params![scan_id, root_path], |r| {
+                        Ok(json!({
+                            "path": r.get::<_, String>(0)?, "parentDir": r.get::<_, String>(1)?,
+                            "name": r.get::<_, String>(2)?, "ownBytes": r.get::<_, i64>(3)?,
+                            "totalBytes": r.get::<_, i64>(4)?, "fileCount": r.get::<_, i64>(5)?, "dirCount": r.get::<_, i64>(6)?,
+                        }))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap_or_default();
+
+        let buckets = self
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT
+                       COALESCE(SUM(CASE WHEN size_bytes >= 1073741824 THEN 1 ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN size_bytes >= 1073741824 THEN allocated_bytes ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN size_bytes >= 104857600 AND size_bytes < 1073741824 THEN 1 ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN size_bytes >= 104857600 AND size_bytes < 1073741824 THEN allocated_bytes ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN size_bytes >= 10485760 AND size_bytes < 104857600 THEN 1 ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN size_bytes >= 10485760 AND size_bytes < 104857600 THEN allocated_bytes ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN size_bytes < 10485760 THEN 1 ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN size_bytes < 10485760 THEN allocated_bytes ELSE 0 END), 0)
+                     FROM sys_files WHERE scan_id = ?",
+                    params![scan_id],
+                    |r| {
+                        Ok(json!([
+                            { "label": "> 1 GB", "count": r.get::<_, i64>(0)?, "bytes": r.get::<_, i64>(1)?, "color": "#ef4444" },
+                            { "label": "100 MB – 1 GB", "count": r.get::<_, i64>(2)?, "bytes": r.get::<_, i64>(3)?, "color": "#f59e0b" },
+                            { "label": "10 – 100 MB", "count": r.get::<_, i64>(4)?, "bytes": r.get::<_, i64>(5)?, "color": "#4f46e5" },
+                            { "label": "< 10 MB", "count": r.get::<_, i64>(6)?, "bytes": r.get::<_, i64>(7)?, "color": "#10b981" },
+                        ]))
+                    },
+                )
+            })
+            .unwrap_or_else(|_| json!([]));
+
+        let (dup_groups, dup_bytes) = self
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(extra_bytes), 0) FROM (
+                       SELECT (COUNT(*) - 1) * size_bytes as extra_bytes
+                       FROM sys_files WHERE scan_id = ? AND size_bytes >= 1048576 AND allocated_bytes > 0
+                       GROUP BY size_bytes HAVING COUNT(*) > 1
+                     )",
+                    params![scan_id],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                )
+            })
+            .unwrap_or((0, 0));
+
+        json!({
+            "hasScan": true,
+            "scan": scan,
+            "status": self.status(),
+            "byCategory": by_category,
+            "topFiles": top_files,
+            "topDirs": top_dirs,
+            "sizeBuckets": buckets,
+            "duplicatePotential": {
+                "candidateGroups": dup_groups,
+                "reclaimableBytes": dup_bytes,
+            },
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_files(
+        &self,
+        search: &str,
+        category: &str,
+        ext: &str,
+        min_size: i64,
+        dir: &str,
+        sort: &str,
+        order: &str,
+        page: i64,
+        limit: i64,
+    ) -> Value {
+        let Some(scan) = self.latest_completed_scan() else {
+            return json!({ "hasScan": false, "files": [], "total": 0, "page": 1, "limit": limit });
+        };
+        let scan_id = scan["id"].as_str().unwrap_or("");
+        let mut clauses = vec!["scan_id = ?".to_string()];
+        let mut bind: Vec<rusqlite::types::Value> =
+            vec![rusqlite::types::Value::Text(scan_id.to_string())];
+
+        if !search.trim().is_empty() {
+            let q = format!("%{}%", search.trim());
+            clauses.push("(name LIKE ? OR path LIKE ?)".to_string());
+            bind.push(rusqlite::types::Value::Text(q.clone()));
+            bind.push(rusqlite::types::Value::Text(q));
+        }
+        if !category.is_empty() && category != "all" {
+            clauses.push("category = ?".to_string());
+            bind.push(rusqlite::types::Value::Text(category.to_string()));
+        }
+        if !ext.trim().is_empty() {
+            let clean = if ext.trim().starts_with('.') {
+                ext.trim().to_lowercase()
+            } else {
+                format!(".{}", ext.trim().to_lowercase())
+            };
+            clauses.push("ext = ?".to_string());
+            bind.push(rusqlite::types::Value::Text(clean));
+        }
+        if min_size > 0 {
+            clauses.push("size_bytes >= ?".to_string());
+            bind.push(rusqlite::types::Value::Integer(min_size));
+        }
+        if !dir.trim().is_empty() {
+            let d = dir.trim().trim_end_matches('/');
+            let d = if d.is_empty() { "/" } else { d };
+            let like = if d == "/" {
+                "/%".to_string()
+            } else {
+                format!("{d}/%")
+            };
+            clauses.push("(parent_dir = ? OR parent_dir LIKE ?)".to_string());
+            bind.push(rusqlite::types::Value::Text(d.to_string()));
+            bind.push(rusqlite::types::Value::Text(like));
+        }
+
+        let col = match sort {
+            "mtime" => "mtime_ms",
+            "name" => "name",
+            "category" => "category",
+            _ => "allocated_bytes",
+        };
+        let dir_sql = if order == "asc" { "ASC" } else { "DESC" };
+        let safe_limit = limit.clamp(10, 200);
+        let safe_page = page.max(1);
+        let offset = (safe_page - 1) * safe_limit;
+        let where_sql = clauses.join(" AND ");
+
+        let total: i64 = self
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    &format!("SELECT COUNT(*) FROM sys_files WHERE {where_sql}"),
+                    rusqlite::params_from_iter(bind.iter()),
+                    |r| r.get(0),
+                )
+            })
+            .unwrap_or(0);
+
+        bind.push(rusqlite::types::Value::Integer(safe_limit));
+        bind.push(rusqlite::types::Value::Integer(offset));
+
+        let files = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT id, path, parent_dir, name, ext, category, size_bytes, allocated_bytes, mtime_ms, mode
+                     FROM sys_files WHERE {where_sql} ORDER BY {col} {dir_sql} LIMIT ? OFFSET ?"
+                ))?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(bind.iter()), |r| {
+                        let path: String = r.get(1)?;
+                        let mode: i64 = r.get(9)?;
+                        Ok(json!({
+                            "id": r.get::<_, i64>(0)?,
+                            "path": path,
+                            "parentDir": r.get::<_, String>(2)?,
+                            "name": r.get::<_, String>(3)?,
+                            "ext": r.get::<_, String>(4)?,
+                            "category": r.get::<_, String>(5)?,
+                            "sizeBytes": r.get::<_, i64>(7)?.max(r.get::<_, i64>(6)?),
+                            "mtimeMs": r.get::<_, i64>(8)?,
+                            "permissions": format_mode(mode as u32),
+                            "protected": self.policy.validate_target(Path::new(&path)).is_err(),
+                        }))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap_or_default();
+
+        json!({
+            "hasScan": true,
+            "scanId": scan_id,
+            "rootPath": scan["root_path"],
+            "truncated": scan["truncated"],
+            "total": total,
+            "page": safe_page,
+            "limit": safe_limit,
+            "files": files,
+        })
+    }
+
+    pub fn dir_sizes(&self, target_path: Option<&str>) -> Value {
+        let Some(scan) = self.latest_completed_scan() else {
+            return json!({ "hasScan": false, "current": Value::Null, "children": [] });
+        };
+        let scan_id = scan["id"].as_str().unwrap_or("");
+        let scan_root = scan["root_path"].as_str().unwrap_or("/");
+        let resolved = target_path
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(scan_root);
+        let resolved = if resolved.len() > 1 {
+            resolved.trim_end_matches('/')
+        } else {
+            resolved
+        };
+
+        let current = self
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT path, parent_dir, name, own_bytes, total_bytes, file_count, dir_count
+                     FROM sys_dirs WHERE scan_id = ? AND path = ?",
+                    params![scan_id, resolved],
+                    |r| {
+                        Ok(json!({
+                            "path": r.get::<_, String>(0)?, "parentDir": r.get::<_, String>(1)?,
+                            "name": r.get::<_, String>(2)?, "ownBytes": r.get::<_, i64>(3)?,
+                            "totalBytes": r.get::<_, i64>(4)?, "fileCount": r.get::<_, i64>(5)?, "dirCount": r.get::<_, i64>(6)?,
+                        }))
+                    },
+                )
+                .optional()
+            })
+            .ok()
+            .flatten();
+
+        let children = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT path, parent_dir, name, own_bytes, total_bytes, file_count, dir_count
+                     FROM sys_dirs WHERE scan_id = ? AND parent_dir = ? ORDER BY total_bytes DESC LIMIT 50",
+                )?;
+                let rows = stmt
+                    .query_map(params![scan_id, resolved], |r| {
+                        Ok(json!({
+                            "path": r.get::<_, String>(0)?, "parentDir": r.get::<_, String>(1)?,
+                            "name": r.get::<_, String>(2)?, "ownBytes": r.get::<_, i64>(3)?,
+                            "totalBytes": r.get::<_, i64>(4)?, "fileCount": r.get::<_, i64>(5)?, "dirCount": r.get::<_, i64>(6)?,
+                        }))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap_or_default();
+
+        let files = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, path, name, ext, category, size_bytes, allocated_bytes, mtime_ms, mode
+                     FROM sys_files WHERE scan_id = ? AND parent_dir = ? ORDER BY allocated_bytes DESC LIMIT 30",
+                )?;
+                let rows = stmt
+                    .query_map(params![scan_id, resolved], |r| {
+                        let path: String = r.get(1)?;
+                        let mode: i64 = r.get(8)?;
+                        Ok(json!({
+                            "id": r.get::<_, i64>(0)?,
+                            "path": path,
+                            "name": r.get::<_, String>(2)?,
+                            "ext": r.get::<_, String>(3)?,
+                            "category": r.get::<_, String>(4)?,
+                            "sizeBytes": r.get::<_, i64>(6)?.max(r.get::<_, i64>(5)?),
+                            "mtimeMs": r.get::<_, i64>(7)?,
+                            "permissions": format_mode(mode as u32),
+                            "protected": self.policy.validate_target(Path::new(&path)).is_err(),
+                        }))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap_or_default();
+
+        json!({ "hasScan": true, "scanRoot": scan_root, "current": current, "children": children, "files": files })
+    }
+
+    pub fn browse(
+        &self,
+        target_path: Option<&str>,
+        show_hidden: bool,
+        home: &Path,
+    ) -> AppResult<Value> {
+        let resolved = target_path
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.to_path_buf());
+        let resolved_str = resolved.to_string_lossy().to_string();
+        if !is_safe_readable_path(&resolved_str) {
+            return Err(AppError::SafetyBlocked(
+                "Cannot browse virtual kernel filesystem path (/proc, /sys, /dev) or traversal path.".to_string(),
+            ));
+        }
+
+        let mut dir_sizes_map: HashMap<String, (i64, i64)> = HashMap::new();
+        let mut file_id_map: HashMap<String, i64> = HashMap::new();
+        if let Some(scan) = self.latest_completed_scan() {
+            let sid = scan["id"].as_str().unwrap_or("");
+            if let Ok(rows) = self.db.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT path, total_bytes, file_count FROM sys_dirs WHERE scan_id = ? AND parent_dir = ?",
+                )?;
+                let res = stmt
+                    .query_map(params![sid, resolved_str], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(res)
+            }) {
+                for (p, b, c) in rows {
+                    dir_sizes_map.insert(p, (b, c));
+                }
+            }
+            if let Ok(rows) = self.db.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, path FROM sys_files WHERE scan_id = ? AND parent_dir = ?",
+                )?;
+                let res = stmt
+                    .query_map(params![sid, resolved_str], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(res)
+            }) {
+                for (id, p) in rows {
+                    file_id_map.insert(p, id);
+                }
+            }
+        }
+
+        let read_dir = fs::read_dir(&resolved)?;
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+
+        for ent in read_dir.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if !show_hidden && name.starts_with('.') {
+                continue;
+            }
+            let full = ent.path();
+            let full_str = full.to_string_lossy().to_string();
+            let Ok(ft) = ent.file_type() else { continue };
+            let Ok(meta) = fs::symlink_metadata(&full) else {
+                continue;
+            };
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let perms = format_mode(meta.mode());
+            let is_sym = ft.is_symlink();
+
+            if ft.is_dir() {
+                let sc = dir_sizes_map.get(&full_str);
+                dirs.push(json!({
+                    "name": name, "path": full_str, "isDir": true, "isSymlink": is_sym,
+                    "sizeBytes": sc.map(|v| v.0), "fileCount": sc.map(|v| v.1),
+                    "mtimeMs": mtime_ms, "permissions": perms,
+                    "protected": self.policy.validate_target(&full).is_err(),
+                }));
+            } else if ft.is_file() {
+                let ext = full
+                    .extension()
+                    .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+                    .unwrap_or_default();
+                let alloc = allocated_bytes(meta.blocks() as i64, meta.size() as i64);
+                files.push(json!({
+                    "id": file_id_map.get(&full_str).copied(),
+                    "name": name, "path": full_str, "isDir": false, "isSymlink": is_sym,
+                    "ext": ext, "category": classify_category(&ext),
+                    "sizeBytes": alloc, "mtimeMs": mtime_ms, "permissions": perms,
+                    "protected": self.policy.validate_target(&full).is_err(),
+                }));
+            }
+        }
+
+        dirs.sort_by(|a, b| {
+            b["sizeBytes"]
+                .as_i64()
+                .unwrap_or(-1)
+                .cmp(&a["sizeBytes"].as_i64().unwrap_or(-1))
+                .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
+        });
+        files.sort_by(|a, b| b["sizeBytes"].as_i64().cmp(&a["sizeBytes"].as_i64()));
+
+        let parent = if resolved_str == "/" {
+            Value::Null
+        } else {
+            json!(resolved
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| "/".to_string()))
+        };
+
+        Ok(json!({
+            "path": resolved_str,
+            "parent": parent,
+            "home": home.to_string_lossy(),
+            "dirs": dirs,
+            "files": files,
+            "hasScanSizes": !dir_sizes_map.is_empty(),
+        }))
+    }
+
+    pub fn find_duplicates(&self, min_bytes: i64, max_groups: i64) -> Value {
+        let Some(scan) = self.latest_completed_scan() else {
+            return json!({ "hasScan": false, "groups": [], "totalReclaimableBytes": 0 });
+        };
+        let scan_id = scan["id"].as_str().unwrap_or("");
+        let min_b = min_bytes.max(65_536);
+        let max_g = max_groups.clamp(1, 50);
+
+        let candidate_sizes: Vec<i64> = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT size_bytes FROM sys_files WHERE scan_id = ? AND size_bytes >= ? AND allocated_bytes > 0
+                     GROUP BY size_bytes HAVING COUNT(*) > 1
+                     ORDER BY (COUNT(*) - 1) * size_bytes DESC LIMIT ?",
+                )?;
+                let res = stmt
+                    .query_map(params![scan_id, min_b, max_g], |r| r.get::<_, i64>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(res)
+            })
+            .unwrap_or_default();
+
+        let mut groups = Vec::new();
+        let mut total_reclaim: i64 = 0;
+
+        for size in candidate_sizes {
+            let candidates: Vec<(i64, String, String, String, i64, i64)> = self
+                .db
+                .with_conn(|conn| {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, path, name, category, size_bytes, mtime_ms
+                         FROM sys_files WHERE scan_id = ? AND size_bytes = ? AND allocated_bytes > 0 LIMIT 15",
+                    )?;
+                    let res = stmt
+                        .query_map(params![scan_id, size], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(res)
+                })
+                .unwrap_or_default();
+
+            let hashed: Vec<(String, Value)> = candidates
+                .into_par_iter()
+                .filter_map(|(id, p, name, cat, sz, mtime)| {
+                    if !is_safe_readable_path(&p) {
+                        return None;
+                    }
+                    let meta = fs::symlink_metadata(&p).ok()?;
+                    if !meta.is_file() || meta.len() as i64 != sz {
+                        return None;
+                    }
+                    let h = hash_file_sample(Path::new(&p), sz as u64).ok()?;
+                    Some((
+                        h,
+                        json!({
+                            "id": id,
+                            "path": p,
+                            "name": name,
+                            "category": cat,
+                            "sizeBytes": sz,
+                            "mtimeMs": mtime,
+                            "protected": self.policy.validate_target(Path::new(&p)).is_err(),
+                        }),
+                    ))
+                })
+                .collect();
+
+            let mut by_hash: HashMap<String, Vec<Value>> = HashMap::new();
+            for (h, val) in hashed {
+                by_hash.entry(h).or_default().push(val);
+            }
+            for (h, list) in by_hash {
+                if list.len() > 1 {
+                    let reclaim = (list.len() as i64 - 1) * size;
+                    total_reclaim += reclaim;
+                    groups.push(json!({
+                        "hash": &h[..16.min(h.len())],
+                        "sizeBytes": size,
+                        "reclaimableBytes": reclaim,
+                        "files": list,
+                    }));
+                }
+            }
+        }
+
+        groups.sort_by(|a, b| {
+            b["reclaimableBytes"]
+                .as_i64()
+                .cmp(&a["reclaimableBytes"].as_i64())
+        });
+        json!({ "hasScan": true, "groups": groups, "totalReclaimableBytes": total_reclaim })
+    }
+}
+
+fn hash_file_sample(path: &Path, size: u64) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    hasher.update(size.to_string().as_bytes());
+    let mut buf = vec![0u8; 1024 * 1024];
+    if size <= 64 * 1024 * 1024 {
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+    } else {
+        let n1 = file.read(&mut buf)?;
+        hasher.update(&buf[..n1]);
+        file.seek(SeekFrom::Start(size.saturating_sub(1024 * 1024)))?;
+        let n2 = file.read(&mut buf)?;
+        hasher.update(&buf[..n2]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}

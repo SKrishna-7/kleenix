@@ -77,9 +77,18 @@ export default function GraveyardPage({ user, toast }) {
     setConfirmOpen(false);
     setCleaning(true);
     try {
+      const ids = Array.from(selected);
+      const dry = await apiFetch('/api/innovations/graveyard/clean', {
+        method: 'POST',
+        body: { artifactIds: ids, dryRun: true },
+      });
+      if ((dry.preview || []).length === 0) {
+        toast('No eligible build folders passed safety checks.', 'warning');
+        return;
+      }
       const res = await apiFetch('/api/innovations/graveyard/clean', {
         method: 'POST',
-        body: { artifactIds: Array.from(selected) },
+        body: { artifactIds: dry.preview.map((p) => p.id), dryRun: false },
       });
       setLastResult(res);
       if (res.updatedScan) setScan(res.updatedScan);

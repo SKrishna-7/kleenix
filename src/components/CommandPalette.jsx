@@ -14,8 +14,8 @@ const COMMANDS = [
   { id: 'cleaner', label: 'Open Junk Finder & Cleaner', icon: Sparkles, group: 'Smart Tools' },
   { id: 'system', label: 'Browse All System Files & Time Machine', icon: HardDrive, group: 'Navigate' },
   { id: 'telemetry', label: 'Open RAM / GPU Monitor & Boost Mode', icon: Activity, group: 'Navigate' },
-  { id: 'alerts', label: 'Alerts & Webhooks', icon: Bell, group: 'Operations' },
-  { id: 'audit', label: 'Audit Logs', icon: ScrollText, group: 'Operations' },
+  { id: 'alerts', label: 'Local Hardware Alerts', icon: Bell, group: 'Operations' },
+  { id: 'audit', label: 'Deletion Log', icon: ScrollText, group: 'Operations' },
   { id: 'settings', label: 'Settings', icon: Settings, group: 'System' },
   { id: '__theme__', label: 'Toggle Dark / Light Mode', icon: Moon, group: 'Actions' },
 ];
@@ -60,7 +60,10 @@ export default function CommandPalette({ open, onClose, onNavigate, onToggleThem
   async function killProcess(p) {
     if (!window.confirm(`End task "${p.command}" (PID ${p.pid})?`)) return;
     try {
-      await apiFetch('/api/telemetry/process/kill', { method: 'POST', body: { pid: p.pid, signal: 'TERM' } });
+      await apiFetch('/api/telemetry/process/kill', {
+        method: 'POST',
+        body: { pid: p.pid, startTime: p.startTime ?? null, signal: 'TERM' },
+      });
       toast(`Sent stop signal to ${p.command} (PID ${p.pid})`);
       onClose();
     } catch (err) {

@@ -1,0 +1,40 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Kleenix",
+  "version": "2.0.0",
+  "identifier": "local.kleenix.desktop",
+  "build": {
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Kleenix — Linux Storage & Telemetry",
+        "width": 1360,
+        "height": 860,
+        "minWidth": 960,
+        "minHeight": 640,
+        "center": true,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["deb", "appimage"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png"
+    ],
+    "category": "Utility",
+    "shortDescription": "Native Linux Storage Analyzer, Safe Junk Cleaner & Hardware Monitor",
+    "longDescription": "Zero-Electron, pure Rust Tauri v2 desktop application with in-process IPC, parallel disk scanning, handle-based safe Junk Cleaner, stale project finder, AI model manager with GPU VRAM fit checks, storage history, and live RAM/GPU/CPU telemetry."
+  }
+}

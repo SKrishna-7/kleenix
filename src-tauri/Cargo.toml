@@ -1,0 +1,31 @@
+[package]
+name = "kleenix"
+version = "2.0.0"
+description = "Kleenix — Native Rust Linux Storage Analyzer, Cleaner & Hardware Monitor"
+authors = ["Kleenix"]
+edition = "2021"
+
+[lib]
+name = "kleenix_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+kleenix-core = { path = "../crates/kleenix-core" }
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+tauri-plugin-notification = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+serde_json = "1"
+chrono = "0.4"
+rusqlite = { version = "0.32", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

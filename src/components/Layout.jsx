@@ -22,8 +22,8 @@ const NAV_GROUPS = [
   {
     label: 'Operations',
     items: [
-      { id: 'alerts', label: 'Alerts & Webhooks', icon: Bell, adminOrBadge: 'alerts' },
-      { id: 'audit', label: 'Audit Logs', icon: ScrollText, adminOnly: true },
+      { id: 'alerts', label: 'Local Alerts', icon: Bell, adminOrBadge: 'alerts' },
+      { id: 'audit', label: 'Deletion Log', icon: ScrollText },
     ],
   },
   {
@@ -38,9 +38,6 @@ export default function Layout({
   activeTab,
   onSelectTab,
   user,
-  verifiedEmail,
-  onSignOut,
-  plan,
   workspaceName,
   telemetry,
   connected,
@@ -66,7 +63,6 @@ export default function Layout({
   const gpuObj = telemetry?.gpu?.gpus?.[0];
   const gpuPct = gpuObj?.utilizationPercent ?? null;
   const diskPct = telemetry?.storage?.root?.percent ?? 0;
-  const usedPct = user?.quotaBytes ? Math.min(100, (user.usedBytes / user.quotaBytes) * 100) : 0;
 
   const sidebarContent = (
     <div className="flex flex-col h-full bg-[var(--surface)] border-r border-[var(--border)]">
@@ -85,7 +81,7 @@ export default function Layout({
           <div>
             <div className="text-sm font-bold tracking-tight text-[var(--text)] leading-none">Kleenix</div>
             <div className="text-[10px] font-medium text-[var(--text-muted)] mt-1 truncate max-w-[130px]">
-              {workspaceName || 'Linux Cloud Node'}
+              {workspaceName || 'My Linux PC'}
             </div>
           </div>
         </button>
@@ -142,29 +138,13 @@ export default function Layout({
         })}
       </nav>
 
-      {/* Verified User Footer */}
+      {/* Local-Only Privacy Footer */}
       <div className="p-3 border-t border-[var(--border)] shrink-0">
-        <div className="flex items-center justify-between gap-2 px-1">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-full flex items-center justify-center text-white text-xs font-semibold shrink-0 bg-[var(--primary)]">
-              {(verifiedEmail || 'K').slice(0, 1).toUpperCase()}
-            </div>
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-[var(--text)] truncate" title={verifiedEmail || ''}>
-                {verifiedEmail || telemetry?.system?.hostname || 'Verified User'}
-              </div>
-              <div className="text-[10px] text-[var(--text-muted)]">Verified via Email</div>
-            </div>
+        <div className="px-2 py-1.5 rounded-lg bg-[var(--surface-muted)]">
+          <div className="text-[11px] font-semibold text-[var(--text)]">100% Local &amp; Private</div>
+          <div className="text-[10px] text-[var(--text-muted)] mt-0.5 truncate">
+            {telemetry?.system?.hostname || 'No account • Zero telemetry'}
           </div>
-          {onSignOut && (
-            <button
-              onClick={onSignOut}
-              title="Switch email"
-              className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-red-500 hover:bg-[var(--danger-soft)] transition-colors cursor-pointer shrink-0"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-            </button>
-          )}
         </div>
       </div>
     </div>
