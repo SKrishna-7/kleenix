@@ -22,7 +22,6 @@ rustix = { version = "1", features = ["fs", "process"] }
 trash = "5"
 dirs = "5"
 regex-lite = "0.1"
-csv = "1"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

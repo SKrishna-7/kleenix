@@ -623,10 +623,7 @@ pub fn is_safe_external_url(url: &str) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return false;
-    }
-    true
+    !authority.is_empty() && !authority.contains('@')
 }
 
 #[tauri::command]

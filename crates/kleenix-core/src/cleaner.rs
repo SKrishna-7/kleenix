@@ -954,7 +954,7 @@ fn build_scan_summary(items: &[IndexedItem], duration_ms: u64, truncated: bool) 
         if cat_items.is_empty() {
             continue;
         }
-        cat_items.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+        cat_items.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
         let total_bytes: u64 = cat_items.iter().map(|i| i.size_bytes).sum();
         let file_count: u64 = cat_items.iter().map(|i| i.file_count).sum();
         cats.push(json!({

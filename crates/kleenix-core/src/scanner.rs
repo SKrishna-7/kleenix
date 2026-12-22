@@ -533,7 +533,7 @@ impl SystemScanner {
             .into_iter()
             .map(|(cat, (cnt, bytes))| (cat, cnt, bytes))
             .collect();
-        by_category.sort_by(|a, b| b.2.cmp(&a.2));
+        by_category.sort_by_key(|a| std::cmp::Reverse(a.2));
         let summary_json = json!({
             "byCategory": by_category
                 .into_iter()
@@ -1151,7 +1151,7 @@ impl SystemScanner {
                         b[2].0 += c2; b[2].1 += b2;
                         b[3].0 += c3; b[3].1 += b3;
                     }
-                    cats.sort_by(|a, b| b.2.cmp(&a.2));
+                    cats.sort_by_key(|a| std::cmp::Reverse(a.2));
                     let cats_json = Value::Array(
                         cats.into_iter()
                             .map(|(cat, count, bytes)| json!({ "category": cat, "count": count, "bytes": bytes }))
