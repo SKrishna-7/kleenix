@@ -350,7 +350,11 @@ impl InnovationsService {
     pub fn ai_models_report(&self) -> Value {
         let scan = self.scanner.latest_completed_scan();
         let tel = self.telemetry.latest();
-        let gpu = tel.as_ref().and_then(|t| t.pointer("/gpu/gpus/0")).cloned();
+        let gpu = tel
+            .as_ref()
+            .and_then(|t| t.get("gpu"))
+            .and_then(crate::telemetry::select_primary_gpu)
+            .cloned();
         let ram_total = tel
             .as_ref()
             .and_then(|t| t.pointer("/ram/totalBytes").and_then(Value::as_u64))
@@ -358,12 +362,18 @@ impl InnovationsService {
         let gpu_vram_mb = gpu
             .as_ref()
             .and_then(|g| g.get("memoryTotalMB").and_then(Value::as_u64))
-            .unwrap_or(0);
-        let gpu_vram_bytes = gpu_vram_mb * 1_048_576;
+            .filter(|mb| *mb > 0);
+        let gpu_vram_bytes = gpu_vram_mb.map(|mb| mb * 1_048_576);
 
         let mut new_idx: HashMap<String, IndexedModel> = HashMap::new();
         let mut models: Vec<Value> = Vec::new();
-        let (mut fits_count, mut offload_count, mut too_large_count, mut dup_count) = (0, 0, 0, 0);
+        let (
+            mut fits_count,
+            mut offload_count,
+            mut too_large_count,
+            mut unknown_count,
+            mut dup_count,
+        ) = (0, 0, 0, 0, 0);
         let mut total_bytes: u64 = 0;
 
         let mut push_model = |id: String,
@@ -387,6 +397,7 @@ impl InnovationsService {
                 Some("fits") => fits_count += 1,
                 Some("offload") => offload_count += 1,
                 Some("too_large") => too_large_count += 1,
+                Some("unknown") => unknown_count += 1,
                 _ => {}
             }
             if is_dup {
@@ -630,10 +641,12 @@ impl InnovationsService {
             "hasScan": scan.is_some() || !models.is_empty(),
             "gpu": gpu.map(|g| json!({
                 "name": g.get("name").cloned().unwrap_or(Value::Null),
+                "vendor": g.get("vendor").cloned().unwrap_or(Value::Null),
+                "suspended": g.get("suspended").cloned().unwrap_or(json!(false)),
                 "memoryTotalMB": gpu_vram_mb,
-                "memoryUsedMB": g.get("memoryUsedMB").cloned().unwrap_or(json!(0)),
+                "memoryUsedMB": g.get("memoryUsedMB").cloned().unwrap_or(Value::Null),
                 "memoryTotalBytes": gpu_vram_bytes,
-                "utilizationPercent": g.get("utilizationPercent").cloned().unwrap_or(json!(0)),
+                "utilizationPercent": g.get("utilizationPercent").cloned().unwrap_or(Value::Null),
                 "temperatureC": g.get("temperatureC").cloned().unwrap_or(Value::Null),
             })),
             "summary": {
@@ -642,6 +655,7 @@ impl InnovationsService {
                 "fitsCount": fits_count,
                 "offloadCount": offload_count,
                 "tooLargeCount": too_large_count,
+                "unknownCount": unknown_count,
                 "duplicateCount": dup_count,
             },
             "models": models,
@@ -1408,10 +1422,11 @@ impl InnovationsService {
             .as_ref()
             .and_then(|t| t.pointer("/storage/root/percent").and_then(Value::as_f64))
             .unwrap_or(0.0);
-        let gpu_temp = tel.as_ref().and_then(|t| {
-            t.pointer("/gpu/gpus/0/temperatureC")
-                .and_then(Value::as_f64)
-        });
+        let gpu_temp = tel
+            .as_ref()
+            .and_then(|t| t.get("gpu"))
+            .and_then(crate::telemetry::select_primary_gpu)
+            .and_then(|g| g.get("temperatureC").and_then(Value::as_f64));
         let nvme_temp = read_nvme_temp_c();
         let safe_junk_gb = self
             .cleaner
@@ -1577,12 +1592,12 @@ fn detect_model_format(name: &str, ext: &str) -> &'static str {
     "Model / Tensor"
 }
 
-fn compute_vram_fit(size_bytes: u64, gpu_vram_bytes: u64, ram_total_bytes: u64) -> Value {
+fn compute_vram_fit(size_bytes: u64, gpu_vram_bytes: Option<u64>, ram_total_bytes: u64) -> Value {
     let est = (size_bytes as f64) * 1.18;
-    if gpu_vram_bytes == 0 {
-        return json!({ "status": "cpu_only", "label": "No GPU Detected", "estVramBytes": est, "tone": "neutral" });
-    }
-    let vram = gpu_vram_bytes as f64;
+    let Some(vram_bytes) = gpu_vram_bytes.filter(|b| *b > 0) else {
+        return json!({ "status": "unknown", "label": "VRAM unknown", "estVramBytes": est, "tone": "neutral" });
+    };
+    let vram = vram_bytes as f64;
     let ram = ram_total_bytes as f64;
     if est <= vram * 0.92 {
         json!({ "status": "fits", "label": "Fits in VRAM", "estVramBytes": est, "tone": "success" })
@@ -2114,5 +2129,30 @@ mod tests {
         let replay = svc.trash_model(&id, false, Some(&pid));
         assert!(matches!(replay, Err(AppError::PreviewRequired)));
         assert!(repo.exists());
+    }
+
+    #[test]
+    fn vram_fit_reports_unknown_when_vram_unreadable() {
+        let gib = 1_073_741_824u64;
+        let none_fit = compute_vram_fit(4 * gib, None, 32 * gib);
+        assert_eq!(none_fit["status"], "unknown");
+        assert_eq!(none_fit["label"], "VRAM unknown");
+
+        let zero_fit = compute_vram_fit(4 * gib, Some(0), 32 * gib);
+        assert_eq!(zero_fit["status"], "unknown");
+        assert_eq!(zero_fit["label"], "VRAM unknown");
+
+        assert_eq!(
+            compute_vram_fit(4 * gib, Some(16 * gib), 32 * gib)["status"],
+            "fits"
+        );
+        assert_eq!(
+            compute_vram_fit(10 * gib, Some(8 * gib), 32 * gib)["status"],
+            "offload"
+        );
+        assert_eq!(
+            compute_vram_fit(30 * gib, Some(8 * gib), 16 * gib)["status"],
+            "too_large"
+        );
     }
 }

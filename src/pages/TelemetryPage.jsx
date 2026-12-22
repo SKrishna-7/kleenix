@@ -59,7 +59,7 @@ export default function TelemetryPage({ telemetry, history, connected, toast }) 
     <div className="space-y-6">
       <SectionHeader
         title="RAM, GPU & Storage Telemetry"
-        subtitle="Direct Linux kernel metrics streamed live via Server-Sent Events (/proc, nvidia-smi, df, lsblk)"
+        subtitle="Direct Linux kernel metrics (/proc, /sys/class/drm, nvidia-smi, df, lsblk)"
         actions={
           <div className="flex items-center gap-2">
             <Badge tone={connected ? 'success' : 'warning'}>
@@ -128,71 +128,112 @@ export default function TelemetryPage({ telemetry, history, connected, toast }) 
 
         {gpuState.gpus.length > 0 ? (
           <div className="grid grid-cols-1 gap-4">
-            {gpuState.gpus.map((g) => (
-              <Card key={g.index}>
-                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-[var(--border)]">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <Badge tone="violet">GPU {g.index}</Badge>
-                      <h3 className="text-base font-semibold text-[var(--text)]">{g.name}</h3>
-                    </div>
-                    <p className="text-xs text-[var(--text-muted)] mt-1">
-                      Vendor: {g.vendor} • Driver: {g.driverVersion}
-                      {g.clockMHz != null ? ` • Core Clock: ${g.clockMHz} MHz` : ''}
-                      {g.fanPercent != null ? ` • Fan: ${g.fanPercent}%` : ''}
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    {g.temperatureC != null && (
-                      <div className="px-3 py-1.5 rounded-lg bg-[var(--surface-muted)] border border-[var(--border)] flex items-center gap-1.5">
-                        <Thermometer className={`w-3.5 h-3.5 ${g.temperatureC >= 80 ? 'text-red-500' : g.temperatureC >= 65 ? 'text-amber-500' : 'text-emerald-500'}`} />
-                        <span className="text-xs font-semibold font-mono-num">{g.temperatureC}°C</span>
+            {gpuState.gpus.map((g) => {
+              const cardProcs = (gpuState.processes || []).filter(
+                (p) => !g.pciAddress || !p.pciAddress || p.pciAddress === g.pciAddress
+              );
+              const vramKnown = g.memoryUsedMB != null && g.memoryTotalMB != null && g.memoryTotalMB > 0;
+              return (
+                <Card key={`${g.index}-${g.pciAddress || g.cardName || g.name}`}>
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-[var(--border)]">
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <Badge tone={g.suspended ? 'neutral' : 'violet'}>
+                          {g.cardName ? g.cardName : `GPU ${g.index}`}
+                        </Badge>
+                        <h3 className="text-base font-semibold text-[var(--text)]">{g.name}</h3>
+                        {g.suspended && <Badge tone="neutral">Suspended (not polled)</Badge>}
                       </div>
-                    )}
-                    {g.powerDrawW != null && (
+                      <p className="text-xs text-[var(--text-muted)] mt-1">
+                        Vendor: {g.vendor || 'Not available'}
+                        {' • '}Driver: {g.driverVersion || 'Not available'}
+                        {g.pciAddress ? ` • PCI: ${g.pciAddress}` : ''}
+                        {' • '}Source: {g.source || 'Not available'}
+                        {' • '}Clock:{' '}
+                        {g.clockMHz != null
+                          ? `${g.clockMHz} MHz${g.maxClockMHz != null ? ` / ${g.maxClockMHz} MHz` : ''}`
+                          : 'Not available'}
+                        {' • '}Fan:{' '}
+                        {g.fanPercent != null
+                          ? `${g.fanPercent}%${g.fanRpm != null ? ` (${g.fanRpm} RPM)` : ''}`
+                          : g.fanRpm != null
+                            ? `${g.fanRpm} RPM`
+                            : 'Not available'}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <div className="px-3 py-1.5 rounded-lg bg-[var(--surface-muted)] border border-[var(--border)] flex items-center gap-1.5">
+                        <Thermometer
+                          className={`w-3.5 h-3.5 ${
+                            g.temperatureC == null
+                              ? 'text-[var(--text-muted)]'
+                              : g.temperatureC >= 80
+                                ? 'text-red-500'
+                                : g.temperatureC >= 65
+                                  ? 'text-amber-500'
+                                  : 'text-emerald-500'
+                          }`}
+                        />
+                        <span className="text-xs font-semibold font-mono-num">
+                          {g.temperatureC != null ? `${g.temperatureC}°C` : 'Not available'}
+                        </span>
+                      </div>
                       <div className="px-3 py-1.5 rounded-lg bg-[var(--surface-muted)] border border-[var(--border)] flex items-center gap-1.5">
                         <Zap className="w-3.5 h-3.5 text-amber-500" />
                         <span className="text-xs font-semibold font-mono-num">
-                          {g.powerDrawW.toFixed(1)} W{g.powerLimitW ? ` / ${g.powerLimitW} W` : ''}
+                          {g.powerDrawW != null
+                            ? `${g.powerDrawW.toFixed(1)} W${g.powerLimitW != null ? ` / ${g.powerLimitW} W` : ''}`
+                            : 'Not available'}
                         </span>
                       </div>
-                    )}
+                    </div>
                   </div>
-                </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-4">
-                  <div className="space-y-4">
-                    <div>
-                      <div className="flex justify-between text-xs mb-1.5">
-                        <span className="font-medium text-[var(--text-secondary)]">GPU Core Utilization</span>
-                        <span className="font-semibold font-mono-num text-[var(--text)]">{g.utilizationPercent}%</span>
-                      </div>
-                      <ProgressBar value={g.utilizationPercent} color="#8b5cf6" height="h-2.5" />
-                    </div>
-                    <div>
-                      <div className="flex justify-between text-xs mb-1.5">
-                        <span className="font-medium text-[var(--text-secondary)]">VRAM Memory Used</span>
-                        <span className="font-semibold font-mono-num text-[var(--text)]">
-                          {g.memoryUsedMB} MiB / {g.memoryTotalMB} MiB ({g.memoryPercent}%)
-                        </span>
-                      </div>
-                      <ProgressBar value={g.memoryPercent} color="#0ea5e9" height="h-2.5" />
-                    </div>
-                    {gpuState.processes.length > 0 && (
-                      <div className="pt-1">
-                        <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-2">
-                          Active GPU Compute Processes
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-4">
+                    <div className="space-y-4">
+                      <div>
+                        <div className="flex justify-between text-xs mb-1.5">
+                          <span className="font-medium text-[var(--text-secondary)]">GPU Core Utilization</span>
+                          <span className="font-semibold font-mono-num text-[var(--text)]">
+                            {g.utilizationPercent != null ? `${g.utilizationPercent}%` : 'Not available'}
+                          </span>
                         </div>
-                        <div className="space-y-1.5">
-                          {gpuState.processes.map((p) => (
-                            <div key={p.pid} className="flex items-center justify-between gap-2 text-xs px-2.5 py-1.5 rounded-lg bg-[var(--surface-muted)]">
-                              <span className="font-mono-num truncate text-[var(--text)] flex-1">
-                                [{p.pid}] {p.name}
-                              </span>
-                              <span className="font-mono-num text-violet-600 dark:text-violet-300 font-semibold shrink-0">
-                                {p.memoryMB} MiB
-                              </span>
-                              <button
+                        {g.utilizationPercent != null ? (
+                          <ProgressBar value={g.utilizationPercent} color="#8b5cf6" height="h-2.5" />
+                        ) : (
+                          <div className="h-2.5 rounded-full bg-[var(--surface-muted)]" />
+                        )}
+                      </div>
+                      <div>
+                        <div className="flex justify-between text-xs mb-1.5">
+                          <span className="font-medium text-[var(--text-secondary)]">VRAM Memory Used</span>
+                          <span className="font-semibold font-mono-num text-[var(--text)]">
+                            {vramKnown
+                              ? `${g.memoryUsedMB} MiB / ${g.memoryTotalMB} MiB (${g.memoryPercent ?? 'Not available'}%)`
+                              : 'Not available'}
+                          </span>
+                        </div>
+                        {vramKnown && g.memoryPercent != null ? (
+                          <ProgressBar value={g.memoryPercent} color="#0ea5e9" height="h-2.5" />
+                        ) : (
+                          <div className="h-2.5 rounded-full bg-[var(--surface-muted)]" />
+                        )}
+                      </div>
+                      {cardProcs.length > 0 && (
+                        <div className="pt-1">
+                          <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-2">
+                            Active GPU Compute Processes
+                          </div>
+                          <div className="space-y-1.5">
+                            {cardProcs.map((p) => (
+                              <div key={`${p.pciAddress || g.index}-${p.pid}`} className="flex items-center justify-between gap-2 text-xs px-2.5 py-1.5 rounded-lg bg-[var(--surface-muted)]">
+                                <span className="font-mono-num truncate text-[var(--text)] flex-1">
+                                  [{p.pid}] {p.name}
+                                </span>
+                                <span className="font-mono-num text-violet-600 dark:text-violet-300 font-semibold shrink-0">
+                                  {p.memoryMB != null ? `${p.memoryMB} MiB` : 'Not available'}
+                                </span>
+                                <button
                                   onClick={() =>
                                     setTargetProc({
                                       pid: p.pid,
@@ -206,39 +247,40 @@ export default function TelemetryPage({ telemetry, history, connected, toast }) 
                                 >
                                   <Square className="w-2.5 h-2.5 fill-current" /> End
                                 </button>
-                            </div>
-                          ))}
+                              </div>
+                            ))}
+                          </div>
                         </div>
-                      </div>
-                    )}
-                  </div>
+                      )}
+                    </div>
 
-                  <div className="h-44">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <AreaChart data={history} margin={{ top: 4, right: 6, left: -24, bottom: 0 }}>
-                        <defs>
-                          <linearGradient id="telGpu" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="5%" stopColor="#8b5cf6" stopOpacity={0.3} />
-                            <stop offset="95%" stopColor="#8b5cf6" stopOpacity={0} />
-                          </linearGradient>
-                        </defs>
-                        <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
-                        <XAxis dataKey="label" tick={{ fontSize: 10, fill: 'var(--text-muted)' }} axisLine={false} tickLine={false} minTickGap={24} />
-                        <YAxis domain={[0, 100]} tick={{ fontSize: 10, fill: 'var(--text-muted)' }} axisLine={false} tickLine={false} unit="%" />
-                        <Tooltip contentStyle={{ background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 10, fontSize: 12 }} />
-                        <Area type="monotone" dataKey="gpuPercent" name="GPU %" stroke="#8b5cf6" strokeWidth={2} fill="url(#telGpu)" isAnimationActive={false} />
-                        <Area type="monotone" dataKey="gpuTemp" name="Temp °C" stroke="#f59e0b" strokeWidth={1.8} fill="none" isAnimationActive={false} />
-                      </AreaChart>
-                    </ResponsiveContainer>
+                    <div className="h-44">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <AreaChart data={history} margin={{ top: 4, right: 6, left: -24, bottom: 0 }}>
+                          <defs>
+                            <linearGradient id={`telGpu-${g.index}`} x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="5%" stopColor="#8b5cf6" stopOpacity={0.3} />
+                              <stop offset="95%" stopColor="#8b5cf6" stopOpacity={0} />
+                            </linearGradient>
+                          </defs>
+                          <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
+                          <XAxis dataKey="label" tick={{ fontSize: 10, fill: 'var(--text-muted)' }} axisLine={false} tickLine={false} minTickGap={24} />
+                          <YAxis domain={[0, 100]} tick={{ fontSize: 10, fill: 'var(--text-muted)' }} axisLine={false} tickLine={false} unit="%" />
+                          <Tooltip contentStyle={{ background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 10, fontSize: 12 }} />
+                          <Area type="monotone" dataKey="gpuPercent" name="GPU %" stroke="#8b5cf6" strokeWidth={2} fill={`url(#telGpu-${g.index})`} isAnimationActive={false} connectNulls={false} />
+                          <Area type="monotone" dataKey="gpuTemp" name="Temp °C" stroke="#f59e0b" strokeWidth={1.8} fill="none" isAnimationActive={false} connectNulls={false} />
+                        </AreaChart>
+                      </ResponsiveContainer>
+                    </div>
                   </div>
-                </div>
-              </Card>
-            ))}
+                </Card>
+              );
+            })}
           </div>
         ) : (
           <Card>
             <div className="text-sm text-[var(--text-muted)] py-6 text-center">
-              No NVIDIA (`nvidia-smi`) or DRM GPU metrics reported on this Linux node.
+              No GPU detected via /sys/class/drm or nvidia-smi. Metrics: Not available.
             </div>
           </Card>
         )}

@@ -54,10 +54,12 @@ export default function ModelsPage({ onNavigate, toast }) {
   }
 
   const gpu = data?.gpu;
+  const gpuVramKnown = gpu?.memoryTotalMB != null && gpu.memoryTotalMB > 0;
   const models = (data?.models || []).filter((m) => {
     if (filter === 'fits' && m.fit.status !== 'fits') return false;
     if (filter === 'offload' && m.fit.status !== 'offload') return false;
     if (filter === 'too_large' && m.fit.status !== 'too_large') return false;
+    if (filter === 'unknown' && m.fit.status !== 'unknown') return false;
     if (filter === 'dup' && !m.isDuplicate) return false;
     if (search.trim()) {
       const q = search.trim().toLowerCase();
@@ -93,14 +95,22 @@ export default function ModelsPage({ onNavigate, toast }) {
             <div>
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-sm font-bold text-[var(--text)]">
-                  {gpu ? gpu.name : 'No NVIDIA/DRM GPU Detected'}
+                  {gpu ? gpu.name : 'No GPU Detected'}
                 </span>
-                {gpu && <Badge tone="violet">Live VRAM Budget</Badge>}
+                {gpu && !gpu.suspended && gpuVramKnown && <Badge tone="violet">Live VRAM Budget</Badge>}
+                {gpu?.suspended && <Badge tone="neutral">Suspended (not polled)</Badge>}
+                {gpu && !gpu.suspended && !gpuVramKnown && <Badge tone="neutral">VRAM Not available</Badge>}
               </div>
               <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                {gpu
-                  ? `${gpu.memoryTotalMB} MiB total VRAM (${formatBytes(gpu.memoryTotalBytes)}) • ${gpu.memoryUsedMB} MiB currently in use${gpu.temperatureC != null ? ` • ${gpu.temperatureC}°C` : ''}`
-                  : 'Run a disk scan to inspect local model weights; VRAM fit requires a detected GPU.'}
+                {!gpu
+                  ? 'VRAM fit is unknown because no GPU was detected.'
+                  : gpu.suspended
+                    ? 'GPU is runtime-suspended and was not woken; VRAM fit is unknown.'
+                    : gpuVramKnown
+                      ? `${gpu.memoryTotalMB} MiB total VRAM (${formatBytes(gpu.memoryTotalBytes)}) • Used: ${
+                          gpu.memoryUsedMB != null ? `${gpu.memoryUsedMB} MiB` : 'Not available'
+                        }${gpu.temperatureC != null ? ` • ${gpu.temperatureC}°C` : ''}`
+                      : 'VRAM size: Not available on this GPU/driver — VRAM fit is unknown.'}
               </p>
             </div>
           </div>
@@ -136,6 +146,9 @@ export default function ModelsPage({ onNavigate, toast }) {
             { id: 'fits', label: `Fits VRAM (${data?.summary?.fitsCount || 0})` },
             { id: 'offload', label: `RAM Offload (${data?.summary?.offloadCount || 0})` },
             { id: 'too_large', label: `Exceeds VRAM (${data?.summary?.tooLargeCount || 0})` },
+            ...(data?.summary?.unknownCount
+              ? [{ id: 'unknown', label: `Unknown (${data.summary.unknownCount})` }]
+              : []),
             { id: 'dup', label: `Duplicates (${data?.summary?.duplicateCount || 0})` },
           ].map((f) => (
             <button
@@ -180,10 +193,17 @@ export default function ModelsPage({ onNavigate, toast }) {
         <div className="grid grid-cols-1 gap-3">
           {models.map((m) => {
             const FitIcon =
-              m.fit.status === 'fits' ? CheckCircle2 : m.fit.status === 'offload' ? AlertTriangle : XCircle;
-            const vramRatio = gpu?.memoryTotalBytes
-              ? Math.min(100, Math.round((m.fit.estVramBytes / gpu.memoryTotalBytes) * 100))
-              : 0;
+              m.fit.status === 'fits'
+                ? CheckCircle2
+                : m.fit.status === 'offload'
+                  ? AlertTriangle
+                  : m.fit.status === 'too_large'
+                    ? XCircle
+                    : Cpu;
+            const vramRatio =
+              gpuVramKnown && gpu?.memoryTotalBytes
+                ? Math.min(100, Math.round((m.fit.estVramBytes / gpu.memoryTotalBytes) * 100))
+                : 0;
             return (
               <Card key={m.path} padding="p-4">
                 <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -203,7 +223,7 @@ export default function ModelsPage({ onNavigate, toast }) {
                       )}
                     </div>
                     <div className="text-[11px] font-mono-num text-[var(--text-muted)] truncate">{m.path}</div>
-                    {gpu && (
+                    {gpuVramKnown && gpu?.memoryTotalBytes ? (
                       <div className="max-w-md pt-1 flex items-center gap-2.5">
                         <ProgressBar
                           value={vramRatio}
@@ -213,6 +233,10 @@ export default function ModelsPage({ onNavigate, toast }) {
                         <span className="text-[10px] font-mono-num text-[var(--text-muted)] shrink-0">
                           Est. {formatBytes(m.fit.estVramBytes)} VRAM ({Math.round((m.fit.estVramBytes / gpu.memoryTotalBytes) * 100)}%)
                         </span>
+                      </div>
+                    ) : (
+                      <div className="text-[10px] font-mono-num text-[var(--text-muted)] pt-0.5">
+                        Est. {formatBytes(m.fit.estVramBytes)} VRAM required • GPU VRAM: Not available
                       </div>
                     )}
                   </div>

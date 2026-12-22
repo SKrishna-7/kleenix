@@ -21,7 +21,12 @@ const CATEGORY_META = {
 
 export default function OverviewPage({ dashboard, telemetry, history, onNavigate }) {
   const ram = telemetry?.ram;
-  const gpu = telemetry?.gpu?.gpus?.[0];
+  const gpuList = telemetry?.gpu?.gpus || [];
+  const gpu =
+    gpuList.find((g) => !g.suspended && g.memoryTotalMB > 0) ||
+    gpuList.find((g) => !g.suspended && (g.utilizationPercent != null || g.temperatureC != null)) ||
+    gpuList.find((g) => !g.suspended) ||
+    gpuList[0];
   const cpu = telemetry?.cpu;
   const rootDisk = telemetry?.storage?.root;
   const storageSummary = dashboard?.storage;
@@ -82,18 +87,40 @@ export default function OverviewPage({ dashboard, telemetry, history, onNavigate
         />
         <StatCard
           title="GPU Load"
-          value={gpu ? `${gpu.utilizationPercent}%` : 'N/A'}
+          value={
+            !gpu
+              ? 'Not available'
+              : gpu.suspended
+                ? 'Suspended'
+                : gpu.utilizationPercent != null
+                  ? `${gpu.utilizationPercent}%`
+                  : 'Not available'
+          }
           subtitle={
-            gpu
-              ? `${gpu.name.replace('Laptop GPU', '').trim()} • ${gpu.memoryUsedMB}/${gpu.memoryTotalMB} MiB${gpu.temperatureC != null ? ` • ${gpu.temperatureC}°C` : ''}`
-              : 'No GPU detected'
+            !gpu
+              ? 'No GPU detected'
+              : gpu.suspended
+                ? `${gpu.name} • Runtime suspended (not polled)`
+                : `${gpu.name.replace('Laptop GPU', '').trim()} • VRAM: ${
+                    gpu.memoryUsedMB != null && gpu.memoryTotalMB != null
+                      ? `${gpu.memoryUsedMB}/${gpu.memoryTotalMB} MiB`
+                      : 'Not available'
+                  }${gpu.temperatureC != null ? ` • ${gpu.temperatureC}°C` : ''}`
           }
           icon={Cpu}
           iconBg="rgb(139 92 246 / 0.14)"
           iconColor="#8b5cf6"
-          percent={gpu?.utilizationPercent}
+          percent={gpu && !gpu.suspended && gpu.utilizationPercent != null ? gpu.utilizationPercent : undefined}
           barColor="#8b5cf6"
-          badge={gpu ? <Badge tone="violet">Live</Badge> : null}
+          badge={
+            gpu ? (
+              gpu.suspended ? (
+                <Badge tone="neutral">Suspended</Badge>
+              ) : (
+                <Badge tone="violet">Live</Badge>
+              )
+            ) : null
+          }
           onClick={() => onNavigate('telemetry')}
         />
         <StatCard
@@ -243,15 +270,19 @@ export default function OverviewPage({ dashboard, telemetry, history, onNavigate
             <div>
               <h2 className="text-sm font-semibold text-[var(--text)]">GPU Utilization &amp; VRAM</h2>
               <p className="text-xs text-[var(--text-muted)]">
-                {gpu ? `${gpu.name} • Driver ${gpu.driverVersion}` : 'GPU telemetry unavailable'}
+                {gpu
+                  ? `${gpu.name} • Driver: ${gpu.driverVersion || 'Not available'}${gpu.suspended ? ' • Suspended' : ''}`
+                  : 'GPU telemetry: Not available'}
               </p>
             </div>
             <div className="flex items-center gap-3 text-xs font-mono-num">
               <span className="flex items-center gap-1.5 text-[var(--text-secondary)]">
-                <span className="w-2 h-2 rounded-full bg-violet-500" /> Load {gpu?.utilizationPercent ?? 0}%
+                <span className="w-2 h-2 rounded-full bg-violet-500" /> Load{' '}
+                {gpu?.utilizationPercent != null ? `${gpu.utilizationPercent}%` : 'Not available'}
               </span>
               <span className="flex items-center gap-1.5 text-[var(--text-secondary)]">
-                <span className="w-2 h-2 rounded-full bg-sky-500" /> VRAM {gpu?.memoryPercent ?? 0}%
+                <span className="w-2 h-2 rounded-full bg-sky-500" /> VRAM{' '}
+                {gpu?.memoryPercent != null ? `${gpu.memoryPercent}%` : 'Not available'}
               </span>
             </div>
           </div>
@@ -280,8 +311,8 @@ export default function OverviewPage({ dashboard, telemetry, history, onNavigate
                     color: 'var(--text)',
                   }}
                 />
-                <Area type="monotone" dataKey="gpuPercent" name="GPU %" stroke="#8b5cf6" strokeWidth={2} fill="url(#ovGpu)" isAnimationActive={false} />
-                <Area type="monotone" dataKey="gpuVramPercent" name="VRAM %" stroke="#0ea5e9" strokeWidth={2} fill="url(#ovVram)" isAnimationActive={false} />
+                <Area type="monotone" dataKey="gpuPercent" name="GPU %" stroke="#8b5cf6" strokeWidth={2} fill="url(#ovGpu)" isAnimationActive={false} connectNulls={false} />
+                <Area type="monotone" dataKey="gpuVramPercent" name="VRAM %" stroke="#0ea5e9" strokeWidth={2} fill="url(#ovVram)" isAnimationActive={false} connectNulls={false} />
               </AreaChart>
             </ResponsiveContainer>
           </div>

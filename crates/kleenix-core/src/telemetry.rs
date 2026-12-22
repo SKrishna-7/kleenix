@@ -99,9 +99,9 @@ impl TelemetryService {
                     "ramPercent": r.get::<_, Option<f64>>(1)?.unwrap_or(0.0),
                     "ramUsedGB": round2(ram_used / 1_073_741_824.0),
                     "cpuPercent": r.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
-                    "gpuPercent": r.get::<_, Option<f64>>(4)?.unwrap_or(0.0),
-                    "gpuVramPercent": r.get::<_, Option<f64>>(5)?.unwrap_or(0.0),
-                    "gpuTemp": r.get::<_, Option<f64>>(6)?.unwrap_or(0.0),
+                    "gpuPercent": r.get::<_, Option<f64>>(4)?,
+                    "gpuVramPercent": r.get::<_, Option<f64>>(5)?,
+                    "gpuTemp": r.get::<_, Option<f64>>(6)?,
                     "diskPercent": r.get::<_, Option<f64>>(7)?.unwrap_or(0.0),
                     "diskReadMBs": round2(dr / 1_048_576.0),
                     "diskWriteMBs": round2(dw / 1_048_576.0),
@@ -256,10 +256,7 @@ impl TelemetryService {
                     json!({ "totalBytes": 0, "usedBytes": 0, "availBytes": 0, "percent": 0.0, "mount": "/" })
                 });
 
-            let primary_gpu = gpu
-                .get("gpus")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first());
+            let primary_gpu = select_primary_gpu(&gpu);
 
             let snapshot = json!({
                 "ts": ts,
@@ -297,16 +294,13 @@ impl TelemetryService {
                 .unwrap_or(0.0);
             let gpu_pct = primary_gpu
                 .and_then(|g| g.get("utilizationPercent"))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
+                .and_then(Value::as_f64);
             let gpu_vram_pct = primary_gpu
                 .and_then(|g| g.get("memoryPercent"))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
+                .and_then(Value::as_f64);
             let gpu_temp = primary_gpu
                 .and_then(|g| g.get("temperatureC"))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
+                .and_then(Value::as_f64);
             let disk_pct = root_mount
                 .get("percent")
                 .and_then(Value::as_f64)
@@ -364,11 +358,9 @@ impl TelemetryService {
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
             let cpu_pct = point["cpuPercent"].as_f64().unwrap_or(0.0);
-            let gpu_pct = point["gpuPercent"].as_f64().unwrap_or(0.0);
-            let gpu_vram = point["gpuVramPercent"].as_f64().unwrap_or(0.0);
-            let gpu_temp = snapshot
-                .pointer("/gpu/gpus/0/temperatureC")
-                .and_then(Value::as_f64);
+            let gpu_pct = point["gpuPercent"].as_f64();
+            let gpu_vram = point["gpuVramPercent"].as_f64();
+            let gpu_temp = point["gpuTemp"].as_f64();
             let disk_pct = point["diskPercent"].as_f64().unwrap_or(0.0);
             let dr = snapshot
                 .pointer("/storage/io/readBps")
@@ -429,7 +421,7 @@ impl TelemetryService {
             return;
         };
 
-        let values = HashMap::from([
+        let mut values = HashMap::from([
             (
                 "ram_percent",
                 snapshot
@@ -451,28 +443,21 @@ impl TelemetryService {
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0),
             ),
-            (
-                "gpu_percent",
-                snapshot
-                    .pointer("/gpu/gpus/0/utilizationPercent")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0),
-            ),
-            (
-                "gpu_vram_percent",
-                snapshot
-                    .pointer("/gpu/gpus/0/memoryPercent")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0),
-            ),
-            (
-                "gpu_temp",
-                snapshot
-                    .pointer("/gpu/gpus/0/temperatureC")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0),
-            ),
         ]);
+        if let Some(primary_gpu) = snapshot.get("gpu").and_then(select_primary_gpu) {
+            if let Some(v) = primary_gpu
+                .get("utilizationPercent")
+                .and_then(Value::as_f64)
+            {
+                values.insert("gpu_percent", v);
+            }
+            if let Some(v) = primary_gpu.get("memoryPercent").and_then(Value::as_f64) {
+                values.insert("gpu_vram_percent", v);
+            }
+            if let Some(v) = primary_gpu.get("temperatureC").and_then(Value::as_f64) {
+                values.insert("gpu_temp", v);
+            }
+        }
 
         let now = Utc::now().to_rfc3339();
         for (rule_id, name, metric, op, threshold, severity) in rules {
@@ -746,138 +731,788 @@ fn parse_opt_f64(s: Option<&&str>) -> Option<f64> {
         .filter(|n| n.is_finite())
 }
 
-fn read_gpu_metrics(refresh_procs: bool, cached_procs: Vec<Value>) -> (Value, Vec<Value>) {
-    if let Ok(out) = run_cmd_with_timeout(
+#[derive(Clone, Debug, PartialEq)]
+struct NvidiaGpuInfo {
+    pci_bus_id: String,
+    name: Option<String>,
+    utilization_percent: Option<f64>,
+    memory_util_percent: Option<f64>,
+    memory_used_mb: Option<u64>,
+    memory_total_mb: Option<u64>,
+    memory_percent: Option<f64>,
+    temperature_c: Option<f64>,
+    power_draw_w: Option<f64>,
+    power_limit_w: Option<f64>,
+    clock_mhz: Option<f64>,
+    fan_percent: Option<f64>,
+    driver_version: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct DrmCard {
+    index: u32,
+    card_name: String,
+    card_path: std::path::PathBuf,
+    dev_path: std::path::PathBuf,
+    vendor: &'static str,
+    device_id: Option<String>,
+    product_name: Option<String>,
+    driver: Option<String>,
+    pci_address: Option<String>,
+    runtime_status: Option<String>,
+    suspended: bool,
+}
+
+fn read_trimmed(path: &std::path::Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn read_uevent_value(dev_path: &std::path::Path, key: &str) -> Option<String> {
+    let text = fs::read_to_string(dev_path.join("uevent")).ok()?;
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == key {
+                let val = v.trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Normalizes PCI bus IDs so `nvidia-smi` (`00000000:01:00.0`) and sysfs (`0000:01:00.0`)
+/// compare equal.
+fn normalize_pci_bus_id(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let (domain_part, rest) = lower.split_once(':')?;
+    let mut parts = rest.split(':');
+    let bus = parts.next()?;
+    let dev_fn = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let (dev, func) = dev_fn.split_once('.')?;
+    let domain_num = u32::from_str_radix(domain_part, 16).ok()?;
+    let bus_num = u8::from_str_radix(bus, 16).ok()?;
+    let dev_num = u8::from_str_radix(dev, 16).ok()?;
+    let func_num = u8::from_str_radix(func, 16).ok()?;
+    Some(format!(
+        "{domain_num:04x}:{bus_num:02x}:{dev_num:02x}.{func_num:x}"
+    ))
+}
+
+fn parse_card_index(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("card")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u32>().ok()
+}
+
+fn vendor_from_hex(hex: Option<&str>) -> &'static str {
+    match hex.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0x10de") => "NVIDIA",
+        Some("0x1002") => "AMD",
+        Some("0x8086") => "Intel",
+        Some("0x15ad") => "VMware",
+        Some("0x1af4") => "VirtIO",
+        Some("0x1b36") => "QEMU",
+        Some("0x1234") => "Bochs/QEMU",
+        Some("0x80ee") => "VirtualBox",
+        Some("0x1414") => "Hyper-V",
+        _ => "Unknown",
+    }
+}
+
+fn read_driver_name(dev_path: &std::path::Path) -> Option<String> {
+    if let Ok(target) = fs::read_link(dev_path.join("driver")) {
+        if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    read_uevent_value(dev_path, "DRIVER")
+}
+
+fn read_pci_address(dev_path: &std::path::Path) -> Option<String> {
+    if let Some(slot) = read_uevent_value(dev_path, "PCI_SLOT_NAME") {
+        if let Some(norm) = normalize_pci_bus_id(&slot) {
+            return Some(norm);
+        }
+    }
+    if let Ok(target) = fs::read_link(dev_path) {
+        if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
+            if let Some(norm) = normalize_pci_bus_id(name) {
+                return Some(norm);
+            }
+        }
+    }
+    None
+}
+
+fn enumerate_drm_cards(drm_root: &std::path::Path) -> Vec<DrmCard> {
+    let Ok(entries) = fs::read_dir(drm_root) else {
+        return Vec::new();
+    };
+    let mut cards = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let card_name = fname.to_string_lossy().to_string();
+        let Some(index) = parse_card_index(&card_name) else {
+            continue;
+        };
+        let card_path = entry.path();
+        let dev_path = card_path.join("device");
+        if !dev_path.is_dir() {
+            continue;
+        }
+        // Reading vendor, device, uevent, driver symlink, and power/runtime_status does not
+        // wake a runtime-suspended GPU.
+        let runtime_status =
+            read_trimmed(&dev_path.join("power/runtime_status")).map(|s| s.to_ascii_lowercase());
+        let suspended = matches!(
+            runtime_status.as_deref(),
+            Some("suspended") | Some("suspending")
+        );
+        let vendor_hex = read_trimmed(&dev_path.join("vendor"));
+        let vendor = vendor_from_hex(vendor_hex.as_deref());
+        let device_id = read_trimmed(&dev_path.join("device")).map(|s| s.to_ascii_lowercase());
+        let product_name = read_trimmed(&dev_path.join("product_name"))
+            .or_else(|| read_trimmed(&dev_path.join("model")));
+        let driver = read_driver_name(&dev_path);
+        let pci_address = read_pci_address(&dev_path);
+
+        cards.push(DrmCard {
+            index,
+            card_name,
+            card_path,
+            dev_path,
+            vendor,
+            device_id,
+            product_name,
+            driver,
+            pci_address,
+            runtime_status,
+            suspended,
+        });
+    }
+    cards.sort_by_key(|c| c.index);
+    cards
+}
+
+#[derive(Default)]
+struct HwmonMetrics {
+    temperature_c: Option<f64>,
+    power_draw_w: Option<f64>,
+    power_limit_w: Option<f64>,
+    clock_mhz: Option<f64>,
+    fan_percent: Option<f64>,
+    fan_rpm: Option<u64>,
+}
+
+fn read_hwmon_metrics(dev_path: &std::path::Path) -> HwmonMetrics {
+    let mut out = HwmonMetrics::default();
+    let Ok(entries) = fs::read_dir(dev_path.join("hwmon")) else {
+        return out;
+    };
+    let mut dirs: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| s.starts_with("hwmon"))
+                && p.is_dir()
+        })
+        .collect();
+    dirs.sort();
+
+    for hdir in dirs {
+        if out.temperature_c.is_none() {
+            let mut preferred: Option<f64> = None;
+            let mut fallback: Option<f64> = None;
+            if let Ok(files) = fs::read_dir(&hdir) {
+                let mut fnames: Vec<String> = files
+                    .flatten()
+                    .map(|f| f.file_name().to_string_lossy().to_string())
+                    .filter(|n| n.starts_with("temp") && n.ends_with("_input"))
+                    .collect();
+                fnames.sort();
+                for fname in fnames {
+                    let prefix = fname.trim_end_matches("_input");
+                    let Some(milli) =
+                        read_trimmed(&hdir.join(&fname)).and_then(|s| s.parse::<f64>().ok())
+                    else {
+                        continue;
+                    };
+                    let temp_c = round1(milli / 1000.0);
+                    if !(-40.0..=200.0).contains(&temp_c) {
+                        continue;
+                    }
+                    let label = read_trimmed(&hdir.join(format!("{prefix}_label")))
+                        .map(|s| s.to_ascii_lowercase());
+                    if matches!(
+                        label.as_deref(),
+                        Some("edge") | Some("junction") | Some("tctl")
+                    ) {
+                        preferred = Some(temp_c);
+                        break;
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(temp_c);
+                    }
+                }
+            }
+            out.temperature_c = preferred.or(fallback);
+        }
+
+        if out.power_draw_w.is_none() {
+            let microwatts = read_trimmed(&hdir.join("power1_average"))
+                .or_else(|| read_trimmed(&hdir.join("power1_input")))
+                .and_then(|s| s.parse::<f64>().ok());
+            if let Some(uw) = microwatts.filter(|v| *v >= 0.0) {
+                out.power_draw_w = Some(round1(uw / 1_000_000.0));
+            }
+        }
+
+        if out.power_limit_w.is_none() {
+            if let Some(uw) = read_trimmed(&hdir.join("power1_cap"))
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| *v > 0.0)
+            {
+                out.power_limit_w = Some(round1(uw / 1_000_000.0));
+            }
+        }
+
+        if out.clock_mhz.is_none() {
+            if let Some(hz) = read_trimmed(&hdir.join("freq1_input"))
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| *v > 0.0)
+            {
+                out.clock_mhz = Some(round1(hz / 1_000_000.0));
+            }
+        }
+
+        if out.fan_rpm.is_none() {
+            out.fan_rpm =
+                read_trimmed(&hdir.join("fan1_input")).and_then(|s| s.parse::<u64>().ok());
+        }
+
+        if out.fan_percent.is_none() {
+            if let Some(pwm) = read_trimmed(&hdir.join("pwm1"))
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| (0.0..=255.0).contains(v))
+            {
+                out.fan_percent = Some(round1((pwm / 255.0) * 100.0));
+            } else if let (Some(rpm), Some(max_rpm)) = (
+                out.fan_rpm,
+                read_trimmed(&hdir.join("fan1_max"))
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|v| *v > 0),
+            ) {
+                out.fan_percent = Some(round1((rpm as f64 / max_rpm as f64) * 100.0).min(100.0));
+            }
+        }
+    }
+    out
+}
+
+fn read_amd_dpm_clock_mhz(dev_path: &std::path::Path) -> Option<f64> {
+    let text = fs::read_to_string(dev_path.join("pp_dpm_sclk")).ok()?;
+    for line in text.lines() {
+        if !line.contains('*') {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        let token = lower.split_whitespace().find(|t| t.ends_with("mhz"))?;
+        let num = token.trim_end_matches("mhz").parse::<f64>().ok()?;
+        if num > 0.0 {
+            return Some(round1(num));
+        }
+    }
+    None
+}
+
+fn read_intel_freq_mhz(card: &DrmCard) -> (Option<f64>, Option<f64>) {
+    let cur = read_trimmed(&card.card_path.join("gt_cur_freq_mhz"))
+        .or_else(|| read_trimmed(&card.card_path.join("gt_act_freq_mhz")))
+        .or_else(|| read_trimmed(&card.dev_path.join("gt_cur_freq_mhz")))
+        .or_else(|| read_trimmed(&card.dev_path.join("tile0/gt0/freq0/cur_freq")))
+        .or_else(|| read_trimmed(&card.dev_path.join("tile0/gt0/freq0/act_freq")))
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| *v > 0.0)
+        .map(round1);
+    let max = read_trimmed(&card.card_path.join("gt_max_freq_mhz"))
+        .or_else(|| read_trimmed(&card.dev_path.join("gt_max_freq_mhz")))
+        .or_else(|| read_trimmed(&card.dev_path.join("tile0/gt0/freq0/max_freq")))
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| *v > 0.0)
+        .map(round1);
+    (cur, max)
+}
+
+fn default_card_name(card: &DrmCard) -> String {
+    if let Some(ref p) = card.product_name {
+        return p.clone();
+    }
+    match (&card.device_id, card.vendor) {
+        (Some(dev_id), "VMware" | "VirtIO" | "QEMU" | "Bochs/QEMU" | "VirtualBox" | "Hyper-V") => {
+            format!("{} Virtual GPU ({dev_id})", card.vendor)
+        }
+        (Some(dev_id), vendor) => format!("{vendor} Graphics ({dev_id})"),
+        (None, vendor) => format!("{vendor} Graphics ({})", card.card_name),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_gpu_json(
+    index: usize,
+    name: String,
+    vendor: &str,
+    source: &str,
+    card_name: Option<&str>,
+    pci_address: Option<&str>,
+    runtime_status: Option<&str>,
+    suspended: bool,
+    utilization_percent: Option<f64>,
+    memory_util_percent: Option<f64>,
+    memory_used_mb: Option<u64>,
+    memory_total_mb: Option<u64>,
+    memory_percent: Option<f64>,
+    temperature_c: Option<f64>,
+    power_draw_w: Option<f64>,
+    power_limit_w: Option<f64>,
+    clock_mhz: Option<f64>,
+    max_clock_mhz: Option<f64>,
+    fan_percent: Option<f64>,
+    fan_rpm: Option<u64>,
+    driver_version: Option<&str>,
+) -> Value {
+    json!({
+        "index": index,
+        "name": name,
+        "vendor": vendor,
+        "source": source,
+        "cardName": card_name,
+        "pciAddress": pci_address,
+        "runtimeStatus": runtime_status,
+        "suspended": suspended,
+        "utilizationPercent": utilization_percent,
+        "memoryUtilPercent": memory_util_percent,
+        "memoryUsedMB": memory_used_mb,
+        "memoryTotalMB": memory_total_mb,
+        "memoryPercent": memory_percent,
+        "temperatureC": temperature_c,
+        "powerDrawW": power_draw_w,
+        "powerLimitW": power_limit_w,
+        "clockMHz": clock_mhz,
+        "maxClockMHz": max_clock_mhz,
+        "fanPercent": fan_percent,
+        "fanRpm": fan_rpm,
+        "driverVersion": driver_version,
+    })
+}
+
+fn collect_gpus_from_sysfs<F>(drm_root: &std::path::Path, query_nvidia: F) -> (Value, Vec<Value>)
+where
+    F: FnOnce() -> Option<(Vec<NvidiaGpuInfo>, Vec<Value>)>,
+{
+    let cards = enumerate_drm_cards(drm_root);
+    let suspended_nvidia_pcis: HashSet<String> = cards
+        .iter()
+        .filter(|c| c.vendor == "NVIDIA" && c.suspended)
+        .filter_map(|c| c.pci_address.clone())
+        .collect();
+    let any_nvidia_suspended = cards.iter().any(|c| c.vendor == "NVIDIA" && c.suspended);
+
+    // Never invoke nvidia-smi if any NVIDIA DRM card is runtime-suspended, because nvidia-smi
+    // can wake suspended GPUs on hybrid laptops.
+    let (nv_gpus, nv_procs) = if any_nvidia_suspended {
+        (Vec::new(), Vec::new())
+    } else {
+        query_nvidia().unwrap_or_default()
+    };
+
+    let mut matched_nv: HashSet<usize> = HashSet::new();
+    let mut gpus: Vec<Value> = Vec::new();
+    let mut used_nvidia_smi = false;
+    let mut used_sysfs = false;
+
+    for card in &cards {
+        let idx = gpus.len();
+        if card.suspended {
+            used_sysfs = true;
+            gpus.push(build_gpu_json(
+                idx,
+                default_card_name(card),
+                card.vendor,
+                "sysfs",
+                Some(&card.card_name),
+                card.pci_address.as_deref(),
+                card.runtime_status.as_deref(),
+                true,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                card.driver.as_deref(),
+            ));
+            continue;
+        }
+
+        if card.vendor == "NVIDIA" {
+            let matched_idx = card.pci_address.as_deref().and_then(|pci| {
+                nv_gpus
+                    .iter()
+                    .enumerate()
+                    .find(|(i, nv)| !matched_nv.contains(i) && nv.pci_bus_id == pci)
+                    .map(|(i, _)| i)
+            });
+
+            if let Some(mi) = matched_idx {
+                matched_nv.insert(mi);
+                used_nvidia_smi = true;
+                let nv = &nv_gpus[mi];
+                gpus.push(build_gpu_json(
+                    idx,
+                    nv.name.clone().unwrap_or_else(|| default_card_name(card)),
+                    "NVIDIA",
+                    "nvidia-smi",
+                    Some(&card.card_name),
+                    Some(&nv.pci_bus_id),
+                    card.runtime_status.as_deref(),
+                    false,
+                    nv.utilization_percent,
+                    nv.memory_util_percent,
+                    nv.memory_used_mb,
+                    nv.memory_total_mb,
+                    nv.memory_percent,
+                    nv.temperature_c,
+                    nv.power_draw_w,
+                    nv.power_limit_w,
+                    nv.clock_mhz,
+                    None,
+                    nv.fan_percent,
+                    None,
+                    nv.driver_version.as_deref().or(card.driver.as_deref()),
+                ));
+            } else {
+                used_sysfs = true;
+                gpus.push(build_gpu_json(
+                    idx,
+                    default_card_name(card),
+                    "NVIDIA",
+                    "sysfs",
+                    Some(&card.card_name),
+                    card.pci_address.as_deref(),
+                    card.runtime_status.as_deref(),
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    card.driver.as_deref(),
+                ));
+            }
+            continue;
+        }
+
+        if card.vendor == "AMD" {
+            used_sysfs = true;
+            let util = read_trimmed(&card.dev_path.join("gpu_busy_percent"))
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| (0.0..=100.0).contains(v))
+                .map(round1);
+            let mem_used = read_trimmed(&card.dev_path.join("mem_info_vram_used"))
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(|b| b / 1_048_576);
+            let mem_total = read_trimmed(&card.dev_path.join("mem_info_vram_total"))
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|b| *b > 0)
+                .map(|b| b / 1_048_576)
+                .filter(|mb| *mb > 0);
+            let mem_pct = match (mem_used, mem_total) {
+                (Some(u), Some(t)) if t > 0 => Some(round1((u as f64 / t as f64) * 100.0)),
+                _ => None,
+            };
+            let mem_util = read_trimmed(&card.dev_path.join("mem_busy_percent"))
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| (0.0..=100.0).contains(v))
+                .map(round1)
+                .or(mem_pct);
+            let hw = read_hwmon_metrics(&card.dev_path);
+            let clock_mhz = hw
+                .clock_mhz
+                .or_else(|| read_amd_dpm_clock_mhz(&card.dev_path));
+
+            gpus.push(build_gpu_json(
+                idx,
+                default_card_name(card),
+                "AMD",
+                "sysfs",
+                Some(&card.card_name),
+                card.pci_address.as_deref(),
+                card.runtime_status.as_deref(),
+                false,
+                util,
+                mem_util,
+                mem_used,
+                mem_total,
+                mem_pct,
+                hw.temperature_c,
+                hw.power_draw_w,
+                hw.power_limit_w,
+                clock_mhz,
+                None,
+                hw.fan_percent,
+                hw.fan_rpm,
+                card.driver.as_deref(),
+            ));
+            continue;
+        }
+
+        if card.vendor == "Intel" {
+            used_sysfs = true;
+            let (clock_mhz, max_clock_mhz) = read_intel_freq_mhz(card);
+            let hw = read_hwmon_metrics(&card.dev_path);
+            gpus.push(build_gpu_json(
+                idx,
+                default_card_name(card),
+                "Intel",
+                "sysfs",
+                Some(&card.card_name),
+                card.pci_address.as_deref(),
+                card.runtime_status.as_deref(),
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                hw.temperature_c,
+                hw.power_draw_w,
+                hw.power_limit_w,
+                clock_mhz.or(hw.clock_mhz),
+                max_clock_mhz,
+                hw.fan_percent,
+                hw.fan_rpm,
+                card.driver.as_deref(),
+            ));
+            continue;
+        }
+
+        // Other / VM GPUs (VMware, VirtIO, QEMU, VirtualBox, Hyper-V, unknown)
+        used_sysfs = true;
+        gpus.push(build_gpu_json(
+            idx,
+            default_card_name(card),
+            card.vendor,
+            "sysfs",
+            Some(&card.card_name),
+            card.pci_address.as_deref(),
+            card.runtime_status.as_deref(),
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            card.driver.as_deref(),
+        ));
+    }
+
+    // Include any active nvidia-smi GPU that has no matching DRM card (e.g. headless compute node).
+    for (i, nv) in nv_gpus.iter().enumerate() {
+        if matched_nv.contains(&i) || suspended_nvidia_pcis.contains(&nv.pci_bus_id) {
+            continue;
+        }
+        used_nvidia_smi = true;
+        let idx = gpus.len();
+        gpus.push(build_gpu_json(
+            idx,
+            nv.name.clone().unwrap_or_else(|| "NVIDIA GPU".to_string()),
+            "NVIDIA",
+            "nvidia-smi",
+            None,
+            Some(&nv.pci_bus_id),
+            None,
+            false,
+            nv.utilization_percent,
+            nv.memory_util_percent,
+            nv.memory_used_mb,
+            nv.memory_total_mb,
+            nv.memory_percent,
+            nv.temperature_c,
+            nv.power_draw_w,
+            nv.power_limit_w,
+            nv.clock_mhz,
+            None,
+            nv.fan_percent,
+            None,
+            nv.driver_version.as_deref(),
+        ));
+    }
+
+    let procs: Vec<Value> = nv_procs
+        .into_iter()
+        .filter(|p| {
+            p.get("pciAddress")
+                .and_then(Value::as_str)
+                .is_none_or(|pci| !suspended_nvidia_pcis.contains(pci))
+        })
+        .collect();
+
+    let source = match (used_nvidia_smi, used_sysfs) {
+        (true, true) => "mixed",
+        (true, false) => "nvidia-smi",
+        (false, true) => "sysfs",
+        (false, false) => "none",
+    };
+
+    (
+        json!({
+            "available": !gpus.is_empty(),
+            "source": source,
+            "gpus": gpus,
+            "processes": procs,
+        }),
+        procs,
+    )
+}
+
+fn query_nvidia_smi(
+    refresh_procs: bool,
+    cached_procs: Vec<Value>,
+) -> Option<(Vec<NvidiaGpuInfo>, Vec<Value>)> {
+    let out = run_cmd_with_timeout(
         "nvidia-smi",
         &[
-            "--query-gpu=index,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,clocks.current.graphics,fan.speed,driver_version",
+            "--query-gpu=pci.bus_id,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,clocks.current.graphics,fan.speed,driver_version",
             "--format=csv,noheader,nounits",
         ],
         Duration::from_secs(3),
-    ) {
-        if out.success {
-            let gpus: Vec<Value> = out
-                .stdout
+    )
+    .ok()?;
+    if !out.success {
+        return None;
+    }
+
+    let gpus: Vec<NvidiaGpuInfo> = out
+        .stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+            let pci_bus_id = normalize_pci_bus_id(cols.first()?)?;
+            let mem_used = parse_opt_f64(cols.get(4)).map(|v| v.round() as u64);
+            let mem_total = parse_opt_f64(cols.get(5))
+                .map(|v| v.round() as u64)
+                .filter(|v| *v > 0);
+            let mem_pct = match (mem_used, mem_total) {
+                (Some(u), Some(t)) if t > 0 => Some(round1((u as f64 / t as f64) * 100.0)),
+                _ => None,
+            };
+            let clean_str = |idx: usize| -> Option<String> {
+                cols.get(idx)
+                    .copied()
+                    .filter(|s| {
+                        !s.is_empty()
+                            && !s.eq_ignore_ascii_case("N/A")
+                            && !s.eq_ignore_ascii_case("[N/A]")
+                            && !s.eq_ignore_ascii_case("[Not Supported]")
+                    })
+                    .map(str::to_string)
+            };
+            Some(NvidiaGpuInfo {
+                pci_bus_id,
+                name: clean_str(1),
+                utilization_percent: parse_opt_f64(cols.get(2)),
+                memory_util_percent: parse_opt_f64(cols.get(3)).or(mem_pct),
+                memory_used_mb: mem_used,
+                memory_total_mb: mem_total,
+                memory_percent: mem_pct,
+                temperature_c: parse_opt_f64(cols.get(6)),
+                power_draw_w: parse_opt_f64(cols.get(7)),
+                power_limit_w: parse_opt_f64(cols.get(8)),
+                clock_mhz: parse_opt_f64(cols.get(9)),
+                fan_percent: parse_opt_f64(cols.get(10)),
+                driver_version: clean_str(11),
+            })
+        })
+        .collect();
+
+    let procs = if refresh_procs {
+        run_cmd_with_timeout(
+            "nvidia-smi",
+            &[
+                "--query-compute-apps=gpu_bus_id,pid,process_name,used_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            Duration::from_secs(2),
+        )
+        .ok()
+        .filter(|o| o.success)
+        .map(|o| {
+            o.stdout
                 .lines()
                 .filter(|l| !l.trim().is_empty())
-                .map(|line| {
+                .filter_map(|line| {
                     let cols: Vec<&str> = line.split(',').map(str::trim).collect();
-                    let mem_used = parse_opt_f64(cols.get(4)).unwrap_or(0.0);
-                    let mem_total = parse_opt_f64(cols.get(5)).unwrap_or(1.0).max(1.0);
-                    let mem_pct = round1((mem_used / mem_total) * 100.0);
-                    json!({
-                        "index": cols.first().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0),
-                        "name": cols.get(1).copied().unwrap_or("NVIDIA GPU"),
-                        "vendor": "NVIDIA",
-                        "utilizationPercent": parse_opt_f64(cols.get(2)).unwrap_or(0.0),
-                        "memoryUtilPercent": parse_opt_f64(cols.get(3)).unwrap_or(mem_pct),
-                        "memoryUsedMB": mem_used.round() as u64,
-                        "memoryTotalMB": mem_total.round() as u64,
-                        "memoryPercent": mem_pct,
-                        "temperatureC": parse_opt_f64(cols.get(6)),
-                        "powerDrawW": parse_opt_f64(cols.get(7)),
-                        "powerLimitW": parse_opt_f64(cols.get(8)),
-                        "clockMHz": parse_opt_f64(cols.get(9)),
-                        "fanPercent": parse_opt_f64(cols.get(10)),
-                        "driverVersion": cols.get(11).copied().unwrap_or("N/A"),
-                    })
+                    let pid = cols.get(1).and_then(|v| v.parse::<i32>().ok())?;
+                    let pci = cols.first().and_then(|v| normalize_pci_bus_id(v));
+                    Some(json!({
+                        "pciAddress": pci,
+                        "pid": pid,
+                        "name": cols.get(2).copied().unwrap_or("process"),
+                        "memoryMB": parse_opt_f64(cols.get(3)),
+                    }))
                 })
-                .collect();
+                .collect()
+        })
+        .unwrap_or(cached_procs)
+    } else {
+        cached_procs
+    };
 
-            let procs = if refresh_procs {
-                run_cmd_with_timeout(
-                    "nvidia-smi",
-                    &["--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"],
-                    Duration::from_secs(2),
-                )
-                .ok()
-                .filter(|o| o.success)
-                .map(|o| {
-                    o.stdout
-                        .lines()
-                        .filter(|l| !l.trim().is_empty())
-                        .map(|line| {
-                            let cols: Vec<&str> = line.split(',').map(str::trim).collect();
-                            json!({
-                                "pid": cols.first().and_then(|v| v.parse::<i32>().ok()).unwrap_or(0),
-                                "name": cols.get(1).copied().unwrap_or("process"),
-                                "memoryMB": parse_opt_f64(cols.get(2)).unwrap_or(0.0),
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or(cached_procs)
-            } else {
-                cached_procs
-            };
+    Some((gpus, procs))
+}
 
-            if !gpus.is_empty() {
-                return (json!({ "available": true, "source": "nvidia-smi", "gpus": gpus, "processes": procs }), procs);
-            }
-        }
-    }
-
-    // AMD / Intel DRM sysfs fallback
-    let mut gpus = Vec::new();
-    if let Ok(entries) = fs::read_dir("/sys/class/drm") {
-        let mut idx = 0;
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !name
-                .strip_prefix("card")
-                .is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()))
-            {
-                continue;
-            }
-            let dev = entry.path().join("device");
-            let Ok(vendor_hex) = fs::read_to_string(dev.join("vendor")) else {
-                continue;
-            };
-            let vendor = match vendor_hex.trim() {
-                "0x1002" => "AMD",
-                "0x8086" => "Intel",
-                "0x10de" => "NVIDIA",
-                _ => "GPU",
-            };
-            let util = fs::read_to_string(dev.join("gpu_busy_percent"))
-                .ok()
-                .and_then(|s| s.trim().parse::<f64>().ok())
-                .unwrap_or(0.0);
-            let mem_used = fs::read_to_string(dev.join("mem_info_vram_used"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(0)
-                / 1_048_576;
-            let mem_total = fs::read_to_string(dev.join("mem_info_vram_total"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(0)
-                / 1_048_576;
-            let mem_pct = if mem_total > 0 {
-                round1((mem_used as f64 / mem_total as f64) * 100.0)
-            } else {
-                0.0
-            };
-            gpus.push(json!({
-                "index": idx, "name": format!("{vendor} Graphics ({name})"), "vendor": vendor,
-                "utilizationPercent": util, "memoryUtilPercent": mem_pct,
-                "memoryUsedMB": mem_used, "memoryTotalMB": mem_total, "memoryPercent": mem_pct,
-                "temperatureC": Value::Null, "powerDrawW": Value::Null, "powerLimitW": Value::Null,
-                "clockMHz": Value::Null, "fanPercent": Value::Null, "driverVersion": "sysfs",
-            }));
-            idx += 1;
-        }
-    }
-    if !gpus.is_empty() {
-        return (
-            json!({ "available": true, "source": "sysfs", "gpus": gpus, "processes": [] }),
-            Vec::new(),
-        );
-    }
-    (
-        json!({ "available": false, "source": "none", "gpus": [], "processes": [] }),
-        Vec::new(),
-    )
+fn read_gpu_metrics(refresh_procs: bool, cached_procs: Vec<Value>) -> (Value, Vec<Value>) {
+    collect_gpus_from_sysfs(std::path::Path::new("/sys/class/drm"), || {
+        query_nvidia_smi(refresh_procs, cached_procs)
+    })
 }
 
 fn read_disks() -> Vec<Value> {
@@ -1004,4 +1639,305 @@ fn read_processes() -> Vec<Value> {
             }))
         })
         .collect()
+}
+
+/// Selects the best GPU for VRAM-fit, history, and alert summaries:
+/// prefers the non-suspended GPU with the largest known VRAM, then any non-suspended
+/// GPU with live utilization/temperature, then the first detected GPU.
+pub fn select_primary_gpu(gpu_section: &Value) -> Option<&Value> {
+    let gpus = gpu_section.get("gpus")?.as_array()?;
+    if gpus.is_empty() {
+        return None;
+    }
+    let best_vram = gpus
+        .iter()
+        .filter(|g| !g.get("suspended").and_then(Value::as_bool).unwrap_or(false))
+        .filter_map(|g| {
+            let mb = g.get("memoryTotalMB").and_then(Value::as_u64)?;
+            (mb > 0).then_some((mb, g))
+        })
+        .max_by_key(|(mb, _)| *mb)
+        .map(|(_, g)| g);
+    if best_vram.is_some() {
+        return best_vram;
+    }
+    gpus.iter()
+        .find(|g| {
+            !g.get("suspended").and_then(Value::as_bool).unwrap_or(false)
+                && (g.get("utilizationPercent").is_some_and(|v| !v.is_null())
+                    || g.get("temperatureC").is_some_and(|v| !v.is_null()))
+        })
+        .or_else(|| {
+            gpus.iter()
+                .find(|g| !g.get("suspended").and_then(Value::as_bool).unwrap_or(false))
+        })
+        .or_else(|| gpus.first())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tempfile::tempdir;
+
+    fn write_file(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        fs::write(path, content).expect("write fake sysfs file");
+    }
+
+    fn make_amd_card(drm_root: &Path, card: &str, pci: &str) {
+        let c = drm_root.join(card);
+        let d = c.join("device");
+        write_file(&d.join("vendor"), "0x1002\n");
+        write_file(&d.join("device"), "0x744c\n");
+        write_file(&d.join("product_name"), "Radeon RX 7900 XTX\n");
+        write_file(
+            &d.join("uevent"),
+            &format!("DRIVER=amdgpu\nPCI_SLOT_NAME={pci}\n"),
+        );
+        write_file(&d.join("power/runtime_status"), "active\n");
+        write_file(&d.join("gpu_busy_percent"), "42\n");
+        write_file(
+            &d.join("mem_info_vram_used"),
+            &(4_294_967_296u64).to_string(),
+        ); // 4096 MiB
+        write_file(
+            &d.join("mem_info_vram_total"),
+            &(25_769_803_776u64).to_string(),
+        ); // 24576 MiB
+        write_file(
+            &d.join("pp_dpm_sclk"),
+            "0: 500Mhz\n1: 2150Mhz *\n2: 2500Mhz\n",
+        );
+        let hw = d.join("hwmon/hwmon0");
+        write_file(&hw.join("temp1_label"), "mem\n");
+        write_file(&hw.join("temp1_input"), "68000\n");
+        write_file(&hw.join("temp2_label"), "edge\n");
+        write_file(&hw.join("temp2_input"), "54500\n");
+        write_file(&hw.join("power1_average"), "145500000\n");
+        write_file(&hw.join("power1_cap"), "355000000\n");
+        write_file(&hw.join("pwm1"), "128\n");
+        write_file(&hw.join("fan1_input"), "1420\n");
+    }
+
+    fn make_intel_card(drm_root: &Path, card: &str, pci: &str, xe_layout: bool) {
+        let c = drm_root.join(card);
+        let d = c.join("device");
+        write_file(&d.join("vendor"), "0x8086\n");
+        write_file(&d.join("device"), "0xa7a0\n");
+        let drv = if xe_layout { "xe" } else { "i915" };
+        write_file(
+            &d.join("uevent"),
+            &format!("DRIVER={drv}\nPCI_SLOT_NAME={pci}\n"),
+        );
+        write_file(&d.join("power/runtime_status"), "active\n");
+        if xe_layout {
+            write_file(&d.join("tile0/gt0/freq0/cur_freq"), "850\n");
+            write_file(&d.join("tile0/gt0/freq0/max_freq"), "1450\n");
+        } else {
+            write_file(&c.join("gt_cur_freq_mhz"), "600\n");
+            write_file(&c.join("gt_max_freq_mhz"), "1300\n");
+        }
+    }
+
+    fn make_nvidia_card(drm_root: &Path, card: &str, pci: &str, runtime_status: &str) {
+        let d = drm_root.join(card).join("device");
+        write_file(&d.join("vendor"), "0x10de\n");
+        write_file(&d.join("device"), "0x2684\n");
+        write_file(
+            &d.join("uevent"),
+            &format!("DRIVER=nvidia\nPCI_SLOT_NAME={pci}\n"),
+        );
+        write_file(
+            &d.join("power/runtime_status"),
+            &format!("{runtime_status}\n"),
+        );
+    }
+
+    #[test]
+    fn amd_sysfs_and_hwmon_and_skips_connectors() {
+        let dir = tempdir().expect("tempdir");
+        let drm = dir.path().join("drm");
+        make_amd_card(&drm, "card1", "0000:03:00.0");
+        // Connector entries and render nodes must be ignored.
+        fs::create_dir_all(drm.join("card1-DP-1")).unwrap();
+        fs::create_dir_all(drm.join("card1-HDMI-A-1")).unwrap();
+        fs::create_dir_all(drm.join("renderD128/device")).unwrap();
+        write_file(&drm.join("version"), "drm 1.1.0\n");
+
+        let (res, _) = collect_gpus_from_sysfs(&drm, || None);
+        assert_eq!(res["available"], true);
+        assert_eq!(res["source"], "sysfs");
+        let gpus = res["gpus"].as_array().unwrap();
+        assert_eq!(gpus.len(), 1);
+        let g = &gpus[0];
+        assert_eq!(g["vendor"], "AMD");
+        assert_eq!(g["name"], "Radeon RX 7900 XTX");
+        assert_eq!(g["driverVersion"], "amdgpu");
+        assert_eq!(g["pciAddress"], "0000:03:00.0");
+        assert_eq!(g["utilizationPercent"], 42.0);
+        assert_eq!(g["memoryUsedMB"], 4096);
+        assert_eq!(g["memoryTotalMB"], 24576);
+        assert_eq!(g["temperatureC"], 54.5); // prefers edge over mem
+        assert_eq!(g["powerDrawW"], 145.5);
+        assert_eq!(g["powerLimitW"], 355.0);
+        assert_eq!(g["clockMHz"], 2150.0); // fallback from pp_dpm_sclk
+        assert_eq!(g["fanPercent"], 50.2);
+        assert_eq!(g["fanRpm"], 1420);
+    }
+
+    #[test]
+    fn intel_i915_and_xe_report_freq_and_null_for_missing_metrics() {
+        let dir = tempdir().expect("tempdir");
+        let drm = dir.path().join("drm");
+        make_intel_card(&drm, "card0", "0000:00:02.0", false);
+        make_intel_card(&drm, "card2", "0000:04:00.0", true);
+
+        let (res, _) = collect_gpus_from_sysfs(&drm, || None);
+        let gpus = res["gpus"].as_array().unwrap();
+        assert_eq!(gpus.len(), 2);
+
+        assert_eq!(gpus[0]["cardName"], "card0");
+        assert_eq!(gpus[0]["driverVersion"], "i915");
+        assert_eq!(gpus[0]["clockMHz"], 600.0);
+        assert_eq!(gpus[0]["maxClockMHz"], 1300.0);
+        assert!(gpus[0]["utilizationPercent"].is_null());
+        assert!(gpus[0]["memoryTotalMB"].is_null());
+        assert!(gpus[0]["memoryUsedMB"].is_null());
+        assert!(gpus[0]["temperatureC"].is_null());
+
+        assert_eq!(gpus[1]["cardName"], "card2");
+        assert_eq!(gpus[1]["driverVersion"], "xe");
+        assert_eq!(gpus[1]["clockMHz"], 850.0);
+        assert_eq!(gpus[1]["maxClockMHz"], 1450.0);
+    }
+
+    #[test]
+    fn suspended_nvidia_never_invokes_nvidia_smi() {
+        let dir = tempdir().expect("tempdir");
+        let drm = dir.path().join("drm");
+        make_intel_card(&drm, "card0", "0000:00:02.0", false);
+        make_nvidia_card(&drm, "card1", "0000:01:00.0", "suspended");
+
+        let called = AtomicBool::new(false);
+        let (res, _) = collect_gpus_from_sysfs(&drm, || {
+            called.store(true, Ordering::SeqCst);
+            None
+        });
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "must not wake suspended NVIDIA GPU"
+        );
+        let gpus = res["gpus"].as_array().unwrap();
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[1]["vendor"], "NVIDIA");
+        assert_eq!(gpus[1]["suspended"], true);
+        assert_eq!(gpus[1]["runtimeStatus"], "suspended");
+        assert!(gpus[1]["utilizationPercent"].is_null());
+        assert!(gpus[1]["memoryTotalMB"].is_null());
+        assert!(gpus[1]["temperatureC"].is_null());
+    }
+
+    #[test]
+    fn mixed_multi_gpu_matches_nvidia_by_normalized_pci_address() {
+        let dir = tempdir().expect("tempdir");
+        let drm = dir.path().join("drm");
+        make_intel_card(&drm, "card0", "0000:00:02.0", false);
+        make_amd_card(&drm, "card1", "0000:03:00.0");
+        make_nvidia_card(&drm, "card2", "0000:01:00.0", "active");
+
+        let (res, procs) = collect_gpus_from_sysfs(&drm, || {
+            Some((
+                vec![NvidiaGpuInfo {
+                    pci_bus_id: normalize_pci_bus_id("00000000:01:00.0").unwrap(),
+                    name: Some("NVIDIA GeForce RTX 4090".to_string()),
+                    utilization_percent: Some(77.0),
+                    memory_util_percent: Some(50.0),
+                    memory_used_mb: Some(12288),
+                    memory_total_mb: Some(24576),
+                    memory_percent: Some(50.0),
+                    temperature_c: Some(67.0),
+                    power_draw_w: Some(310.0),
+                    power_limit_w: Some(450.0),
+                    clock_mhz: Some(2520.0),
+                    fan_percent: Some(61.0),
+                    driver_version: Some("560.35.03".to_string()),
+                }],
+                vec![json!({
+                    "pciAddress": "0000:01:00.0",
+                    "pid": 4321,
+                    "name": "llama-server",
+                    "memoryMB": 10000.0,
+                })],
+            ))
+        });
+
+        assert_eq!(res["available"], true);
+        assert_eq!(res["source"], "mixed");
+        let gpus = res["gpus"].as_array().unwrap();
+        assert_eq!(gpus.len(), 3);
+        assert_eq!(gpus[0]["vendor"], "Intel");
+        assert_eq!(gpus[1]["vendor"], "AMD");
+        assert_eq!(gpus[2]["vendor"], "NVIDIA");
+        assert_eq!(gpus[2]["source"], "nvidia-smi");
+        assert_eq!(gpus[2]["name"], "NVIDIA GeForce RTX 4090");
+        assert_eq!(gpus[2]["cardName"], "card2");
+        assert_eq!(gpus[2]["memoryTotalMB"], 24576);
+        assert_eq!(gpus[2]["driverVersion"], "560.35.03");
+        assert_eq!(procs.len(), 1);
+
+        // Primary GPU should pick a discrete GPU with known VRAM, not card0 Intel iGPU.
+        let primary = select_primary_gpu(&res).unwrap();
+        assert_eq!(primary["memoryTotalMB"], 24576);
+    }
+
+    #[test]
+    fn none_vm_and_unreadable_sysfs_never_crash_or_fake_zero() {
+        let dir = tempdir().expect("tempdir");
+
+        // Missing DRM directory
+        let (none_res, _) = collect_gpus_from_sysfs(&dir.path().join("does-not-exist"), || None);
+        assert_eq!(none_res["available"], false);
+        assert_eq!(none_res["source"], "none");
+        assert_eq!(none_res["gpus"].as_array().unwrap().len(), 0);
+
+        // VM GPU + unreadable/garbage metrics
+        let drm = dir.path().join("drm");
+        let vm = drm.join("card0/device");
+        write_file(&vm.join("vendor"), "0x1af4\n");
+        write_file(&vm.join("device"), "0x1050\n");
+        write_file(
+            &vm.join("uevent"),
+            "DRIVER=virtio-pci\nPCI_SLOT_NAME=0000:00:05.0\n",
+        );
+
+        let bad_amd = drm.join("card1/device");
+        write_file(&bad_amd.join("vendor"), "0x1002\n");
+        write_file(&bad_amd.join("gpu_busy_percent"), "not-a-number\n");
+        write_file(&bad_amd.join("mem_info_vram_total"), "0\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let secret_metric = bad_amd.join("mem_info_vram_used");
+            write_file(&secret_metric, "123456\n");
+            let mut perms = fs::metadata(&secret_metric).unwrap().permissions();
+            perms.set_mode(0o000);
+            let _ = fs::set_permissions(&secret_metric, perms);
+        }
+
+        let (res, _) = collect_gpus_from_sysfs(&drm, || None);
+        let gpus = res["gpus"].as_array().unwrap();
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[0]["vendor"], "VirtIO");
+        assert!(gpus[0]["utilizationPercent"].is_null());
+        assert!(gpus[0]["memoryTotalMB"].is_null());
+        assert_eq!(gpus[1]["vendor"], "AMD");
+        assert!(gpus[1]["utilizationPercent"].is_null());
+        assert!(gpus[1]["memoryTotalMB"].is_null());
+        assert!(gpus[1]["memoryPercent"].is_null());
+    }
 }
