@@ -49,7 +49,7 @@ export default function SettingsPage({ theme, onToggleTheme, onSaved, updateInfo
   }
 
   const safeDownloadUrl =
-    updateInfo?.downloadUrl && /^https?:\/\//i.test(updateInfo.downloadUrl)
+    updateInfo?.downloadUrl && /^https:\/\//i.test(updateInfo.downloadUrl)
       ? updateInfo.downloadUrl
       : null;
 

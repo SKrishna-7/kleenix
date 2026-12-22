@@ -54,7 +54,7 @@ export default function Layout({
   const showUpdateBanner =
     Boolean(updateInfo?.updateAvailable) && (updateInfo?.required || !dismissedUpdate);
   const safeDownloadUrl =
-    updateInfo?.downloadUrl && /^https?:\/\//i.test(updateInfo.downloadUrl)
+    updateInfo?.downloadUrl && /^https:\/\//i.test(updateInfo.downloadUrl)
       ? updateInfo.downloadUrl
       : null;
 

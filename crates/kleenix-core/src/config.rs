@@ -10,8 +10,6 @@ pub struct AppConfig {
     pub logs_dir: PathBuf,
     pub db_path: PathBuf,
     pub home_dir: PathBuf,
-    pub env_supabase_url: String,
-    pub env_supabase_anon_key: String,
 }
 
 impl AppConfig {
@@ -31,31 +29,11 @@ impl AppConfig {
         let _ = fs::create_dir_all(&logs_dir);
         let db_path = data_dir.join("kleenix.db");
 
-        // Optional read-only update check configuration (publishable key only)
-        let env_supabase_url = std::env::var("SUPABASE_URL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| option_env!("KLEENIX_SUPABASE_URL").map(str::to_string))
-            .unwrap_or_default()
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-
-        let env_supabase_anon_key = std::env::var("SUPABASE_ANON_KEY")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| option_env!("KLEENIX_SUPABASE_ANON_KEY").map(str::to_string))
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-
         Self {
             data_dir,
             logs_dir,
             db_path,
             home_dir,
-            env_supabase_url,
-            env_supabase_anon_key,
         }
     }
 }

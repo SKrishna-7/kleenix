@@ -6,8 +6,8 @@ pub mod innovations;
 pub mod process;
 pub mod safety;
 pub mod scanner;
-pub mod supabase;
 pub mod telemetry;
+pub mod updates;
 
 use cleaner::JunkCleaner;
 use config::{init_logging, AppConfig};
@@ -17,8 +17,8 @@ use innovations::InnovationsService;
 use safety::SafetyPolicy;
 use scanner::SystemScanner;
 use std::sync::Arc;
-use supabase::UpdateChecker;
 use telemetry::TelemetryService;
+use updates::UpdateChecker;
 
 /// In-process Rust engine consumed directly via Tauri IPC (zero HTTP server, zero open ports).
 #[derive(Clone)]
@@ -55,11 +55,13 @@ impl KleenixEngine {
             cfg.home_dir.clone(),
             cfg.data_dir.clone(),
         );
-        let updates = UpdateChecker::new(cfg.clone());
+        let updates = UpdateChecker::new();
 
         let inno_hook = innovations.clone();
         scanner.set_on_complete(Arc::new(move || {
-            let _ = inno_hook.record_snapshot();
+            if let Err(err) = inno_hook.record_snapshot() {
+                tracing::warn!(error = %err, "failed to record post-scan storage snapshot");
+            }
         }));
 
         Ok(Self {
