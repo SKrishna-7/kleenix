@@ -52,6 +52,8 @@ All deletions require a `previewId` from the preview step; items whose identity 
 
 ### From `.deb` (Ubuntu / Debian)
 
+Download `Kleenix_2.0.0_amd64.deb` and `SHA256SUMS` from the [v2.0.0-beta.1 GitHub Release](https://github.com/SKrishna-7/kleenix/releases/tag/v2.0.0-beta.1) (or browse [all releases](https://github.com/SKrishna-7/kleenix/releases)).
+
 Verify the checksum first, then install:
 
 ```bash
