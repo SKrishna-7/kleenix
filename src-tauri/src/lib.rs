@@ -579,6 +579,26 @@ async fn app_check_update(
     serde_json::to_value(info).map_err(err_str)
 }
 
+#[tauri::command]
+fn usage_ping_status(engine: State<'_, KleenixEngine>) -> Value {
+    engine.ping.status()
+}
+
+#[tauri::command]
+fn usage_ping_set_enabled(
+    engine: State<'_, KleenixEngine>,
+    enabled: bool,
+) -> Result<Value, String> {
+    let status = engine.ping.set_enabled(enabled).map_err(err_str)?;
+    if enabled {
+        let ping_svc = engine.ping.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = ping_svc.maybe_send().await;
+        });
+    }
+    Ok(status)
+}
+
 pub fn is_safe_external_url(url: &str) -> bool {
     if url.is_empty() || url.len() > 2048 {
         return false;
@@ -661,6 +681,7 @@ pub fn run() {
         .get_setting_i64("telemetry_interval_ms", 3000)
         .max(2000) as u64;
     let updates_for_check = engine.updates.clone();
+    let ping_for_start = engine.ping.clone();
     let engine_state = engine.clone();
     let _rt_handle = rt.handle().clone();
 
@@ -708,6 +729,8 @@ pub fn run() {
             alert_rule_delete,
             deletion_logs_list,
             app_check_update,
+            usage_ping_status,
+            usage_ping_set_enabled,
             open_external_url,
         ])
         .setup(move |app| {
@@ -721,7 +744,7 @@ pub fn run() {
                 }
             });
 
-            // Optional startup check for newer release (read-only, no tracking)
+            // Optional startup check for newer release (notify-only, silent on failure)
             let notify_app = app.handle().clone();
             rt.spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(4)).await;
@@ -740,6 +763,12 @@ pub fn run() {
                         .body(body)
                         .show();
                 }
+            });
+
+            // Opt-in anonymous daily usage ping (off by default, no-op if endpoint is empty)
+            rt.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                let _ = ping_for_start.maybe_send().await;
             });
 
             // Ensure telemetry background loop stops cleanly on window close

@@ -3,6 +3,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod innovations;
+pub mod ping;
 pub mod process;
 pub mod safety;
 pub mod scanner;
@@ -14,6 +15,7 @@ use config::{init_logging, AppConfig};
 use db::Database;
 use error::AppResult;
 use innovations::InnovationsService;
+use ping::UsagePingService;
 use safety::SafetyPolicy;
 use scanner::SystemScanner;
 use std::sync::Arc;
@@ -30,6 +32,7 @@ pub struct KleenixEngine {
     pub cleaner: JunkCleaner,
     pub innovations: InnovationsService,
     pub updates: UpdateChecker,
+    pub ping: UsagePingService,
     pub policy: SafetyPolicy,
 }
 
@@ -56,6 +59,7 @@ impl KleenixEngine {
             cfg.data_dir.clone(),
         );
         let updates = UpdateChecker::new();
+        let ping = UsagePingService::new(db.clone());
 
         let inno_hook = innovations.clone();
         scanner.set_on_complete(Arc::new(move || {
@@ -72,6 +76,7 @@ impl KleenixEngine {
             cleaner,
             innovations,
             updates,
+            ping,
             policy,
         })
     }

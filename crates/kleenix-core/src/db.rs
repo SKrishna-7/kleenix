@@ -322,6 +322,11 @@ impl Database {
         Ok(())
     }
 
+    pub fn delete_setting(&self, key: &str) -> AppResult<()> {
+        self.with_conn(|conn| conn.execute("DELETE FROM settings WHERE key = ?", params![key]))?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn log_deletion(
         &self,

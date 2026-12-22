@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 
 pub const APP_VERSION: &str = "2.0.0";
 pub const SCHEMA_VERSION: i32 = 2;
+/// Single HTTPS endpoint for opt-in anonymous usage pings.
+/// Left empty intentionally until the telemetry backend is deployed; when empty, nothing is sent.
+pub const USAGE_PING_ENDPOINT: &str = "";
 
 #[derive(Clone, Debug)]
 pub struct AppConfig {

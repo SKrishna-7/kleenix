@@ -142,7 +142,7 @@ export default function Layout({
         <div className="px-2 py-1.5 rounded-lg bg-[var(--surface-muted)]">
           <div className="text-[11px] font-semibold text-[var(--text)]">100% Local &amp; Private</div>
           <div className="text-[10px] text-[var(--text-muted)] mt-0.5 truncate">
-            {telemetry?.system?.hostname || 'No account • Zero telemetry'}
+            {telemetry?.system?.hostname || 'No account • Opt-in ping only'}
           </div>
         </div>
       </div>

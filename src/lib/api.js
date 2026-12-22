@@ -143,9 +143,17 @@ export async function apiFetch(rawUrl, options = {}) {
       });
     }
 
-    // Optional read-only update check
+    // Optional notify-only update check
     if (path === '/api/app/update') {
       return await invoke('app_check_update', { force: q.get('force') === 'true' });
+    }
+
+    // Opt-in anonymous usage ping (off by default)
+    if (path === '/api/app/ping' && method === 'GET') {
+      return await invoke('usage_ping_status');
+    }
+    if (path === '/api/app/ping' && method === 'POST') {
+      return await invoke('usage_ping_set_enabled', { enabled: Boolean(body.enabled) });
     }
 
     throw new Error(`Unsupported IPC route: ${method} ${path}`);
