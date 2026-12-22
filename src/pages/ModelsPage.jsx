@@ -98,19 +98,45 @@ export default function ModelsPage({ onNavigate, toast }) {
                   {gpu ? gpu.name : 'No GPU Detected'}
                 </span>
                 {gpu && !gpu.suspended && gpuVramKnown && <Badge tone="violet">Live VRAM Budget</Badge>}
-                {gpu?.suspended && <Badge tone="neutral">Suspended (not polled)</Badge>}
-                {gpu && !gpu.suspended && !gpuVramKnown && <Badge tone="neutral">VRAM Not available</Badge>}
+                {gpu?.suspended && gpu.vramCached && (
+                  <Badge tone="neutral">Cached VRAM (GPU sleeping)</Badge>
+                )}
+                {gpu?.suspended && !gpu.vramCached && (
+                  <Badge tone="neutral">Suspended (not polled)</Badge>
+                )}
+                {gpu && !gpu.suspended && !gpuVramKnown && (
+                  <Badge tone="neutral">VRAM Not available</Badge>
+                )}
+                {gpu?.suspended && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={async () => {
+                      try {
+                        await apiFetch('/api/telemetry/gpu/refresh', { method: 'POST' });
+                        toast('Checked GPU status and cached VRAM size');
+                        load();
+                      } catch (err) {
+                        toast(err.message, 'error');
+                      }
+                    }}
+                  >
+                    Wake &amp; Check
+                  </Button>
+                )}
               </div>
               <p className="text-xs text-[var(--text-secondary)] mt-0.5">
                 {!gpu
                   ? 'VRAM fit is unknown because no GPU was detected.'
-                  : gpu.suspended
-                    ? 'GPU is runtime-suspended and was not woken; VRAM fit is unknown.'
-                    : gpuVramKnown
-                      ? `${gpu.memoryTotalMB} MiB total VRAM (${formatBytes(gpu.memoryTotalBytes)}) • Used: ${
-                          gpu.memoryUsedMB != null ? `${gpu.memoryUsedMB} MiB` : 'Not available'
-                        }${gpu.temperatureC != null ? ` • ${gpu.temperatureC}°C` : ''}`
-                      : 'VRAM size: Not available on this GPU/driver — VRAM fit is unknown.'}
+                  : gpu.suspended && gpu.vramCached
+                    ? `Cached ${gpu.memoryTotalMB} MiB total VRAM (${formatBytes(gpu.memoryTotalBytes)}) • Live usage: Not available while GPU sleeps.`
+                    : gpu.suspended
+                      ? 'GPU is runtime-suspended and was not woken; VRAM fit is unknown until checked.'
+                      : gpuVramKnown
+                        ? `${gpu.memoryTotalMB} MiB total VRAM (${formatBytes(gpu.memoryTotalBytes)}) • Used: ${
+                            gpu.memoryUsedMB != null ? `${gpu.memoryUsedMB} MiB` : 'Not available'
+                          }${gpu.temperatureC != null ? ` • ${gpu.temperatureC}°C` : ''}`
+                        : 'VRAM size: Not available on this GPU/driver — VRAM fit is unknown.'}
               </p>
             </div>
           </div>

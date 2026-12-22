@@ -15,6 +15,7 @@ export default function TelemetryPage({ telemetry, history, connected, toast }) 
   const [procFilter, setProcFilter] = useState('');
   const [targetProc, setTargetProc] = useState(null); // { pid, command, user, memPercent, cpuPercent, rssBytes, memoryMB, source }
   const [killing, setKilling] = useState(false);
+  const [waking, setWaking] = useState(false);
 
   const ram = telemetry?.ram || {};
   const cpu = telemetry?.cpu || {};
@@ -33,6 +34,18 @@ export default function TelemetryPage({ telemetry, history, connected, toast }) 
   const ramUsedPct = ram.totalBytes ? (ram.usedBytes / ram.totalBytes) * 100 : 0;
   const ramCachePct = ram.totalBytes ? ((ram.cachedBytes || 0) / ram.totalBytes) * 100 : 0;
   const ramBufPct = ram.totalBytes ? ((ram.buffersBytes || 0) / ram.totalBytes) * 100 : 0;
+
+  async function handleWakeGpu() {
+    setWaking(true);
+    try {
+      await apiFetch('/api/telemetry/gpu/refresh', { method: 'POST' });
+      toast?.('Checked GPU status and cached model/VRAM specs');
+    } catch (err) {
+      toast?.(err.message, 'error');
+    } finally {
+      setWaking(false);
+    }
+  }
 
   async function handleEndTask(signal) {
     if (!targetProc) return;
@@ -62,6 +75,11 @@ export default function TelemetryPage({ telemetry, history, connected, toast }) 
         subtitle="Direct Linux kernel metrics (/proc, /sys/class/drm, nvidia-smi, df, lsblk)"
         actions={
           <div className="flex items-center gap-2">
+            {gpuState.gpus.some((g) => g.suspended) && (
+              <Button size="sm" variant="secondary" loading={waking} onClick={handleWakeGpu}>
+                Wake &amp; Check GPU
+              </Button>
+            )}
             <Badge tone={connected ? 'success' : 'warning'}>
               <span className={`w-1.5 h-1.5 rounded-full ${connected ? 'bg-emerald-500' : 'bg-amber-500'}`} />
               {connected ? 'Live Stream Active' : 'Reconnecting...'}
@@ -210,7 +228,9 @@ export default function TelemetryPage({ telemetry, history, connected, toast }) 
                           <span className="font-semibold font-mono-num text-[var(--text)]">
                             {vramKnown
                               ? `${g.memoryUsedMB} MiB / ${g.memoryTotalMB} MiB (${g.memoryPercent ?? 'Not available'}%)`
-                              : 'Not available'}
+                              : g.cachedMemoryTotalMB
+                                ? `Not available (cached total: ${g.cachedMemoryTotalMB} MiB)`
+                                : 'Not available'}
                           </span>
                         </div>
                         {vramKnown && g.memoryPercent != null ? (

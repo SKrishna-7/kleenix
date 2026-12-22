@@ -81,6 +81,15 @@ async fn get_telemetry_current(engine: State<'_, KleenixEngine>) -> Result<Value
 }
 
 #[tauri::command]
+async fn telemetry_refresh_gpu(engine: State<'_, KleenixEngine>) -> Result<Value, String> {
+    let latest = engine.telemetry.refresh_gpu_wake().await;
+    Ok(json!({
+        "latest": latest,
+        "history": engine.telemetry.history(),
+    }))
+}
+
+#[tauri::command]
 fn kill_user_process(
     engine: State<'_, KleenixEngine>,
     pid: i32,
@@ -699,6 +708,7 @@ pub fn run() {
             save_settings,
             get_dashboard,
             get_telemetry_current,
+            telemetry_refresh_gpu,
             kill_user_process,
             boost_candidates,
             boost_run,

@@ -41,6 +41,9 @@ export async function apiFetch(rawUrl, options = {}) {
     }
     if (path === '/api/system/scan/status') return await invoke('system_scan_status');
     if (path === '/api/system/scan/cancel' && method === 'POST') return await invoke('system_scan_cancel');
+    if (path === '/api/telemetry/gpu/refresh' && method === 'POST') {
+      return await invoke('telemetry_refresh_gpu');
+    }
     if (path === '/api/system/overview') return await invoke('system_overview');
     if (path === '/api/system/files') {
       return await invoke('system_files', {

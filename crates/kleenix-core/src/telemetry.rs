@@ -31,6 +31,16 @@ struct PrevNet {
     tx: u64,
 }
 
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct CachedGpuSpec {
+    name: String,
+    memory_total_mb: Option<u64>,
+    driver_version: Option<String>,
+}
+
+const GPU_SPECS_SETTING_KEY: &str = "gpu_cached_specs";
+
 struct TelemetryState {
     latest: Option<Value>,
     history: Vec<Value>,
@@ -44,6 +54,7 @@ struct TelemetryState {
     cached_block_devices: Vec<Value>,
     cached_processes: Vec<Value>,
     cached_gpu_procs: Vec<Value>,
+    cached_gpu_specs: HashMap<String, CachedGpuSpec>,
 }
 
 #[derive(Clone)]
@@ -115,6 +126,11 @@ impl TelemetryService {
             history.reverse();
         }
 
+        let cached_gpu_specs: HashMap<String, CachedGpuSpec> = db
+            .get_setting(GPU_SPECS_SETTING_KEY)
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+
         Self {
             db,
             state: Arc::new(Mutex::new(TelemetryState {
@@ -130,6 +146,7 @@ impl TelemetryService {
                 cached_block_devices: Vec::new(),
                 cached_processes: Vec::new(),
                 cached_gpu_procs: Vec::new(),
+                cached_gpu_specs,
             })),
             tx,
         }
@@ -186,13 +203,24 @@ impl TelemetryService {
     pub async fn poll(&self, force: bool) {
         let svc = self.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            svc.poll_sync(force);
+            svc.poll_sync(force, false);
         })
         .await;
     }
 
-    fn poll_sync(&self, force: bool) {
-        let (need_slow, need_gpu_procs, prev_gpu_procs, prev_cpu, prev_disk, prev_net) = {
+    /// Explicitly wakes/checks suspended GPUs once when triggered by the user.
+    /// Background polling remains suspend-safe and never invokes `nvidia-smi` on sleeping GPUs.
+    pub async fn refresh_gpu_wake(&self) -> Option<Value> {
+        let svc = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            svc.poll_sync(true, true);
+        })
+        .await;
+        self.latest()
+    }
+
+    fn poll_sync(&self, force: bool, allow_wake: bool) {
+        let (need_slow, need_gpu_procs, prev_gpu_procs, prev_specs, prev_cpu, prev_disk, prev_net) = {
             let Ok(s) = self.state.lock() else { return };
             if !force && s.latest.is_some() && self.tx.receiver_count() == 0 {
                 return;
@@ -201,13 +229,14 @@ impl TelemetryService {
                 .last_slow_poll
                 .is_none_or(|t| t.elapsed() > Duration::from_secs(12))
                 || s.cached_disks.is_empty();
-            let gproc = s
-                .last_gpu_proc_poll
-                .is_none_or(|t| t.elapsed() > Duration::from_secs(10));
+            let gproc = allow_wake
+                || s.last_gpu_proc_poll
+                    .is_none_or(|t| t.elapsed() > Duration::from_secs(10));
             (
                 slow,
                 gproc,
                 s.cached_gpu_procs.clone(),
+                s.cached_gpu_specs.clone(),
                 s.prev_cpu.as_ref().map(|p| p.entries.clone()),
                 s.prev_disk
                     .as_ref()
@@ -220,7 +249,15 @@ impl TelemetryService {
         let (cpu, new_prev_cpu) = read_cpu_stats(prev_cpu.as_deref());
         let (disk_io, new_prev_disk) = read_disk_io(prev_disk);
         let (net_io, new_prev_net) = read_net_io(prev_net);
-        let (gpu, updated_gpu_procs) = read_gpu_metrics(need_gpu_procs, prev_gpu_procs);
+        let (gpu, updated_gpu_procs, updated_specs) =
+            read_gpu_metrics(need_gpu_procs, prev_gpu_procs, allow_wake, &prev_specs);
+        if updated_specs != prev_specs {
+            if let Ok(val) = serde_json::to_value(&updated_specs) {
+                if let Err(err) = self.db.set_setting(GPU_SPECS_SETTING_KEY, &val) {
+                    tracing::warn!(error = %err, "failed to persist cached GPU specs");
+                }
+            }
+        }
         let slow_data = if need_slow {
             Some((read_disks(), read_block_devices(), read_processes()))
         } else {
@@ -230,6 +267,7 @@ impl TelemetryService {
         let ts = now_ms();
         let (snapshot, point, should_persist) = {
             let Ok(mut s) = self.state.lock() else { return };
+            s.cached_gpu_specs = updated_specs;
             s.prev_cpu = Some(PrevCpu {
                 entries: new_prev_cpu,
             });
@@ -1122,7 +1160,23 @@ fn build_gpu_json(
     })
 }
 
+#[cfg(test)]
 fn collect_gpus_from_sysfs<F>(drm_root: &std::path::Path, query_nvidia: F) -> (Value, Vec<Value>)
+where
+    F: FnOnce() -> Option<(Vec<NvidiaGpuInfo>, Vec<Value>)>,
+{
+    let empty = HashMap::new();
+    let (res, procs, _) =
+        collect_gpus_from_sysfs_with_options(drm_root, false, &empty, query_nvidia);
+    (res, procs)
+}
+
+fn collect_gpus_from_sysfs_with_options<F>(
+    drm_root: &std::path::Path,
+    allow_wake: bool,
+    cached_specs: &HashMap<String, CachedGpuSpec>,
+    query_nvidia: F,
+) -> (Value, Vec<Value>, HashMap<String, CachedGpuSpec>)
 where
     F: FnOnce() -> Option<(Vec<NvidiaGpuInfo>, Vec<Value>)>,
 {
@@ -1134,14 +1188,16 @@ where
         .collect();
     let any_nvidia_suspended = cards.iter().any(|c| c.vendor == "NVIDIA" && c.suspended);
 
-    // Never invoke nvidia-smi if any NVIDIA DRM card is runtime-suspended, because nvidia-smi
-    // can wake suspended GPUs on hybrid laptops.
-    let (nv_gpus, nv_procs) = if any_nvidia_suspended {
+    // Never invoke nvidia-smi during background polling if any NVIDIA DRM card is
+    // runtime-suspended, because nvidia-smi wakes suspended GPUs on hybrid laptops.
+    // Only invoke it when the user explicitly clicks "Wake & Check" (`allow_wake = true`).
+    let (nv_gpus, nv_procs) = if any_nvidia_suspended && !allow_wake {
         (Vec::new(), Vec::new())
     } else {
         query_nvidia().unwrap_or_default()
     };
 
+    let mut next_specs = cached_specs.clone();
     let mut matched_nv: HashSet<usize> = HashSet::new();
     let mut gpus: Vec<Value> = Vec::new();
     let mut used_nvidia_smi = false;
@@ -1150,10 +1206,68 @@ where
     for card in &cards {
         let idx = gpus.len();
         if card.suspended {
+            // If the user explicitly woke the GPU (`allow_wake = true`), match nvidia-smi first.
+            let woke_nv_idx = if allow_wake && card.vendor == "NVIDIA" {
+                card.pci_address.as_deref().and_then(|pci| {
+                    nv_gpus
+                        .iter()
+                        .enumerate()
+                        .find(|(i, nv)| !matched_nv.contains(i) && nv.pci_bus_id == pci)
+                        .map(|(i, _)| i)
+                })
+            } else {
+                None
+            };
+            if let Some(mi) = woke_nv_idx {
+                matched_nv.insert(mi);
+                used_nvidia_smi = true;
+                let nv = &nv_gpus[mi];
+                let name = nv.name.clone().unwrap_or_else(|| default_card_name(card));
+                next_specs.insert(
+                    nv.pci_bus_id.clone(),
+                    CachedGpuSpec {
+                        name: name.clone(),
+                        memory_total_mb: nv.memory_total_mb,
+                        driver_version: nv.driver_version.clone(),
+                    },
+                );
+                gpus.push(build_gpu_json(
+                    idx,
+                    name,
+                    "NVIDIA",
+                    "nvidia-smi",
+                    Some(&card.card_name),
+                    Some(&nv.pci_bus_id),
+                    Some("active"),
+                    false,
+                    nv.utilization_percent,
+                    nv.memory_util_percent,
+                    nv.memory_used_mb,
+                    nv.memory_total_mb,
+                    nv.memory_percent,
+                    nv.temperature_c,
+                    nv.power_draw_w,
+                    nv.power_limit_w,
+                    nv.clock_mhz,
+                    None,
+                    nv.fan_percent,
+                    None,
+                    nv.driver_version.as_deref().or(card.driver.as_deref()),
+                ));
+                continue;
+            }
+
             used_sysfs = true;
-            gpus.push(build_gpu_json(
+            let cached = card.pci_address.as_ref().and_then(|p| next_specs.get(p));
+            let name = cached
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| default_card_name(card));
+            let driver = cached
+                .and_then(|s| s.driver_version.as_deref())
+                .or(card.driver.as_deref());
+            let mut obj = build_gpu_json(
                 idx,
-                default_card_name(card),
+                name,
                 card.vendor,
                 "sysfs",
                 Some(&card.card_name),
@@ -1172,8 +1286,12 @@ where
                 None,
                 None,
                 None,
-                card.driver.as_deref(),
-            ));
+                driver,
+            );
+            if let Some(cached_mb) = cached.and_then(|s| s.memory_total_mb).filter(|m| *m > 0) {
+                obj["cachedMemoryTotalMB"] = json!(cached_mb);
+            }
+            gpus.push(obj);
             continue;
         }
 
@@ -1190,9 +1308,18 @@ where
                 matched_nv.insert(mi);
                 used_nvidia_smi = true;
                 let nv = &nv_gpus[mi];
+                let name = nv.name.clone().unwrap_or_else(|| default_card_name(card));
+                next_specs.insert(
+                    nv.pci_bus_id.clone(),
+                    CachedGpuSpec {
+                        name: name.clone(),
+                        memory_total_mb: nv.memory_total_mb,
+                        driver_version: nv.driver_version.clone(),
+                    },
+                );
                 gpus.push(build_gpu_json(
                     idx,
-                    nv.name.clone().unwrap_or_else(|| default_card_name(card)),
+                    name,
                     "NVIDIA",
                     "nvidia-smi",
                     Some(&card.card_name),
@@ -1409,6 +1536,7 @@ where
             "processes": procs,
         }),
         procs,
+        next_specs,
     )
 }
 
@@ -1515,10 +1643,18 @@ fn query_nvidia_smi_procs(refresh_procs: bool, cached_procs: Vec<Value>) -> Vec<
     .unwrap_or(cached_procs)
 }
 
-fn read_gpu_metrics(refresh_procs: bool, cached_procs: Vec<Value>) -> (Value, Vec<Value>) {
-    collect_gpus_from_sysfs(std::path::Path::new("/sys/class/drm"), || {
-        query_nvidia_smi(refresh_procs, cached_procs)
-    })
+fn read_gpu_metrics(
+    refresh_procs: bool,
+    cached_procs: Vec<Value>,
+    allow_wake: bool,
+    cached_specs: &HashMap<String, CachedGpuSpec>,
+) -> (Value, Vec<Value>, HashMap<String, CachedGpuSpec>) {
+    collect_gpus_from_sysfs_with_options(
+        std::path::Path::new("/sys/class/drm"),
+        allow_wake,
+        cached_specs,
+        || query_nvidia_smi(refresh_procs, cached_procs),
+    )
 }
 
 fn read_disks() -> Vec<Value> {
@@ -1648,8 +1784,9 @@ fn read_processes() -> Vec<Value> {
 }
 
 /// Selects the best GPU for VRAM-fit, history, and alert summaries:
-/// prefers the non-suspended GPU with the largest known VRAM, then any non-suspended
-/// GPU with live utilization/temperature, then the first detected GPU.
+/// prefers the non-suspended GPU with the largest live VRAM, then any non-suspended
+/// GPU with live utilization/temperature, then a suspended GPU with cached VRAM,
+/// then the first non-suspended GPU, then the first detected GPU.
 pub fn select_primary_gpu(gpu_section: &Value) -> Option<&Value> {
     let gpus = gpu_section.get("gpus")?.as_array()?;
     if gpus.is_empty() {
@@ -1672,6 +1809,15 @@ pub fn select_primary_gpu(gpu_section: &Value) -> Option<&Value> {
             !g.get("suspended").and_then(Value::as_bool).unwrap_or(false)
                 && (g.get("utilizationPercent").is_some_and(|v| !v.is_null())
                     || g.get("temperatureC").is_some_and(|v| !v.is_null()))
+        })
+        .or_else(|| {
+            gpus.iter()
+                .filter_map(|g| {
+                    let mb = g.get("cachedMemoryTotalMB").and_then(Value::as_u64)?;
+                    (mb > 0).then_some((mb, g))
+                })
+                .max_by_key(|(mb, _)| *mb)
+                .map(|(_, g)| g)
         })
         .or_else(|| {
             gpus.iter()
@@ -1960,5 +2106,75 @@ mod tests {
         assert_eq!(procs[0]["memoryMB"], 128.0);
         assert!(procs[1]["startTime"].is_null());
         assert!(procs[1]["memoryMB"].is_null());
+    }
+
+    #[test]
+    fn cached_specs_shown_while_suspended_and_wake_updates() {
+        let dir = tempdir().expect("tempdir");
+        let drm = dir.path().join("drm");
+        make_intel_card(&drm, "card1", "0000:00:02.0", false);
+        make_nvidia_card(&drm, "card2", "0000:01:00.0", "suspended");
+
+        let mut initial_cache = HashMap::new();
+        initial_cache.insert(
+            "0000:01:00.0".to_string(),
+            CachedGpuSpec {
+                name: "NVIDIA GeForce RTX 4050 Laptop GPU".to_string(),
+                memory_total_mb: Some(6141),
+                driver_version: Some("595.99.02".to_string()),
+            },
+        );
+
+        // Background poll (`allow_wake = false`) must NOT call nvidia-smi, keeps live metrics null,
+        // yet surfaces cached name + cachedMemoryTotalMB and selects it as primary over empty iGPU.
+        let called = AtomicBool::new(false);
+        let (res, _, _) = collect_gpus_from_sysfs_with_options(&drm, false, &initial_cache, || {
+            called.store(true, Ordering::SeqCst);
+            None
+        });
+        assert!(!called.load(Ordering::SeqCst));
+        let nv = &res["gpus"][1];
+        assert_eq!(nv["name"], "NVIDIA GeForce RTX 4050 Laptop GPU");
+        assert_eq!(nv["driverVersion"], "595.99.02");
+        assert_eq!(nv["cachedMemoryTotalMB"], 6141);
+        assert!(nv["memoryTotalMB"].is_null());
+        assert!(nv["utilizationPercent"].is_null());
+        assert_eq!(
+            select_primary_gpu(&res).unwrap()["cachedMemoryTotalMB"],
+            6141
+        );
+
+        // Explicit wake (`allow_wake = true`) calls nvidia-smi once and refreshes cached specs.
+        let called_wake = AtomicBool::new(false);
+        let empty = HashMap::new();
+        let (woke, _, next_specs) =
+            collect_gpus_from_sysfs_with_options(&drm, true, &empty, || {
+                called_wake.store(true, Ordering::SeqCst);
+                Some((
+                    vec![NvidiaGpuInfo {
+                        pci_bus_id: "0000:01:00.0".to_string(),
+                        name: Some("NVIDIA GeForce RTX 4050 Laptop GPU".to_string()),
+                        utilization_percent: Some(12.0),
+                        memory_util_percent: Some(1.0),
+                        memory_used_mb: Some(15),
+                        memory_total_mb: Some(6141),
+                        memory_percent: Some(0.2),
+                        temperature_c: Some(46.0),
+                        power_draw_w: Some(8.0),
+                        power_limit_w: Some(80.0),
+                        clock_mhz: Some(210.0),
+                        fan_percent: None,
+                        driver_version: Some("595.99.02".to_string()),
+                    }],
+                    Vec::new(),
+                ))
+            });
+        assert!(called_wake.load(Ordering::SeqCst));
+        assert_eq!(woke["gpus"][1]["suspended"], false);
+        assert_eq!(woke["gpus"][1]["memoryTotalMB"], 6141);
+        assert_eq!(
+            next_specs.get("0000:01:00.0").unwrap().memory_total_mb,
+            Some(6141)
+        );
     }
 }

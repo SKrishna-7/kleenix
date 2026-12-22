@@ -22,9 +22,13 @@ const CATEGORY_META = {
 export default function OverviewPage({ dashboard, telemetry, history, onNavigate }) {
   const ram = telemetry?.ram;
   const gpuList = telemetry?.gpu?.gpus || [];
-  const gpu =
+  const sleepingDiscrete = gpuList.find((g) => g.suspended && g.vendor !== 'Intel');
+  const activeWithMetrics =
     gpuList.find((g) => !g.suspended && g.memoryTotalMB > 0) ||
-    gpuList.find((g) => !g.suspended && (g.utilizationPercent != null || g.temperatureC != null)) ||
+    gpuList.find((g) => !g.suspended && (g.utilizationPercent != null || g.temperatureC != null));
+  const gpu =
+    activeWithMetrics ||
+    sleepingDiscrete ||
     gpuList.find((g) => !g.suspended) ||
     gpuList[0];
   const cpu = telemetry?.cpu;
@@ -91,7 +95,7 @@ export default function OverviewPage({ dashboard, telemetry, history, onNavigate
             !gpu
               ? 'Not available'
               : gpu.suspended
-                ? 'Suspended'
+                ? 'Sleeping'
                 : gpu.utilizationPercent != null
                   ? `${gpu.utilizationPercent}%`
                   : 'Not available'
@@ -100,7 +104,9 @@ export default function OverviewPage({ dashboard, telemetry, history, onNavigate
             !gpu
               ? 'No GPU detected'
               : gpu.suspended
-                ? `${gpu.name} • Runtime suspended (not polled)`
+                ? `${gpu.name.replace('Laptop GPU', '').trim()} • Sleeping to save battery${
+                    gpu.cachedMemoryTotalMB ? ` • ${gpu.cachedMemoryTotalMB} MiB` : ''
+                  }`
                 : `${gpu.name.replace('Laptop GPU', '').trim()} • VRAM: ${
                     gpu.memoryUsedMB != null && gpu.memoryTotalMB != null
                       ? `${gpu.memoryUsedMB}/${gpu.memoryTotalMB} MiB`

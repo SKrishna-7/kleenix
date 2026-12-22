@@ -359,10 +359,16 @@ impl InnovationsService {
             .as_ref()
             .and_then(|t| t.pointer("/ram/totalBytes").and_then(Value::as_u64))
             .unwrap_or(16 * 1_073_741_824);
-        let gpu_vram_mb = gpu
+        let live_vram_mb = gpu
             .as_ref()
             .and_then(|g| g.get("memoryTotalMB").and_then(Value::as_u64))
             .filter(|mb| *mb > 0);
+        let cached_vram_mb = gpu
+            .as_ref()
+            .and_then(|g| g.get("cachedMemoryTotalMB").and_then(Value::as_u64))
+            .filter(|mb| *mb > 0);
+        let gpu_vram_mb = live_vram_mb.or(cached_vram_mb);
+        let vram_cached = live_vram_mb.is_none() && cached_vram_mb.is_some();
         let gpu_vram_bytes = gpu_vram_mb.map(|mb| mb * 1_048_576);
 
         let mut new_idx: HashMap<String, IndexedModel> = HashMap::new();
@@ -643,6 +649,7 @@ impl InnovationsService {
                 "name": g.get("name").cloned().unwrap_or(Value::Null),
                 "vendor": g.get("vendor").cloned().unwrap_or(Value::Null),
                 "suspended": g.get("suspended").cloned().unwrap_or(json!(false)),
+                "vramCached": vram_cached,
                 "memoryTotalMB": gpu_vram_mb,
                 "memoryUsedMB": g.get("memoryUsedMB").cloned().unwrap_or(Value::Null),
                 "memoryTotalBytes": gpu_vram_bytes,
