@@ -12,7 +12,15 @@ import CleanerPage from './pages/CleanerPage.jsx';
 import ModelsPage from './pages/ModelsPage.jsx';
 import GraveyardPage from './pages/GraveyardPage.jsx';
 import CommandPalette from './components/CommandPalette.jsx';
+import SplashScreen from './components/SplashScreen.jsx';
 import { apiFetch } from './lib/api.js';
+
+const INITIAL_BOOT_STEPS = [
+  { id: 'settings', title: 'Workspace preferences', label: 'Loading preferences...', status: 'pending' },
+  { id: 'telemetry', title: 'Hardware sensors', label: 'Reading CPU, RAM, GPU & disk sensors...', status: 'pending' },
+  { id: 'dashboard', title: 'Storage summary & alerts', label: 'Loading storage summary & alerts...', status: 'pending' },
+  { id: 'stream', title: 'Live telemetry stream', label: 'Connecting live telemetry stream...', status: 'pending' },
+];
 
 export default function App() {
   const [workspaceName, setWorkspaceName] = useState('My Linux PC');
@@ -28,6 +36,10 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [updateInfo, setUpdateInfo] = useState(null);
   const [dismissedUpdate, setDismissedUpdate] = useState(false);
+
+  const [bootSteps, setBootSteps] = useState(INITIAL_BOOT_STEPS);
+  const [splashVisible, setSplashVisible] = useState(true);
+  const [splashMounted, setSplashMounted] = useState(true);
 
   useEffect(() => {
     const onKey = (e) => {
@@ -59,30 +71,67 @@ export default function App() {
       setDashboard(d);
       if (d.telemetry) setTelemetry(d.telemetry);
       if (d.history?.length) setHistory(d.history);
+      return true;
     } catch {
       // ignore initial poll race
+      return false;
     }
   }, []);
 
   useEffect(() => {
-    apiFetch('/api/settings')
+    let active = true;
+    let fadeTimer = null;
+    let safetyTimer = null;
+    let unlisten = null;
+    let finished = false;
+
+    const markStep = (id, status) => {
+      if (!active) return;
+      setBootSteps((prev) => prev.map((s) => (s.id === id ? { ...s, status } : s)));
+    };
+
+    const finishBoot = () => {
+      if (!active || finished) return;
+      finished = true;
+      if (safetyTimer) clearTimeout(safetyTimer);
+      setBootSteps((prev) =>
+        prev.map((s) => (s.status === 'pending' ? { ...s, status: 'skipped' } : s))
+      );
+      // Wait one brief frame so users can see the completed checklist, then fade out.
+      fadeTimer = setTimeout(() => {
+        if (!active) return;
+        setSplashVisible(false);
+        fadeTimer = setTimeout(() => {
+          if (active) setSplashMounted(false);
+        }, 320);
+      }, 220);
+    };
+
+    // Never trap the user on the load screen if a startup probe stalls or errors.
+    safetyTimer = setTimeout(finishBoot, 4500);
+
+    const pSettings = apiFetch('/api/settings')
       .then((s) => {
         if (s?.workspaceName) setWorkspaceName(s.workspaceName);
+        markStep('settings', 'done');
       })
-      .catch(() => {});
+      .catch(() => markStep('settings', 'skipped'));
 
-    loadDashboard();
-    apiFetch('/api/telemetry/current')
+    const pDashboard = loadDashboard().then((ok) => {
+      markStep('dashboard', ok ? 'done' : 'skipped');
+    });
+
+    const pTelemetry = apiFetch('/api/telemetry/current')
       .then((d) => {
         if (d.latest) setTelemetry(d.latest);
         if (d.history?.length) setHistory(d.history);
         setConnected(true);
+        markStep('telemetry', 'done');
       })
-      .catch(() => {});
+      .catch(() => markStep('telemetry', 'skipped'));
 
     // Pure in-process Tauri event stream (zero HTTP / SSE ports)
-    let unlisten = null;
-    listen('telemetry', (event) => {
+    const pStream = listen('telemetry', (event) => {
       const msg = event.payload;
       if (!msg) return;
       setConnected(true);
@@ -95,13 +144,23 @@ export default function App() {
       }
     })
       .then((fn) => {
-        unlisten = fn;
+        if (!active) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+        markStep('stream', 'done');
       })
-      .catch(() => {});
+      .catch(() => markStep('stream', 'skipped'));
+
+    Promise.allSettled([pSettings, pDashboard, pTelemetry, pStream]).then(finishBoot);
 
     const dashTimer = setInterval(loadDashboard, 15000);
     return () => {
+      active = false;
       if (unlisten) unlisten();
+      if (fadeTimer) clearTimeout(fadeTimer);
+      if (safetyTimer) clearTimeout(safetyTimer);
       clearInterval(dashTimer);
     };
   }, [loadDashboard]);
@@ -190,6 +249,7 @@ export default function App() {
         toast={toast}
       />
       <ToastContainer toasts={toasts} onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))} />
+      {splashMounted && <SplashScreen steps={bootSteps} visible={splashVisible} />}
     </>
   );
 }
