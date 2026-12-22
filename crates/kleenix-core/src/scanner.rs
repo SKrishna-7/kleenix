@@ -54,12 +54,22 @@ fn format_mode(mode: u32) -> String {
 
 type ScanCompleteHook = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Clone, Debug)]
+struct ScanPreview {
+    file_id: i64,
+    path: PathBuf,
+    allowed_root: PathBuf,
+    alloc_bytes: u64,
+    identity: FileIdentity,
+}
+
 #[derive(Clone)]
 pub struct SystemScanner {
     db: Database,
     policy: SafetyPolicy,
     active: Arc<Mutex<Option<Value>>>,
     cancelled: Arc<AtomicBool>,
+    previews: Arc<Mutex<HashMap<String, ScanPreview>>>,
     on_complete: Arc<Mutex<Option<ScanCompleteHook>>>,
 }
 
@@ -70,6 +80,7 @@ impl SystemScanner {
             policy,
             active: Arc::new(Mutex::new(None)),
             cancelled: Arc::new(AtomicBool::new(false)),
+            previews: Arc::new(Mutex::new(HashMap::new())),
             on_complete: Arc::new(Mutex::new(None)),
         }
     }
@@ -704,25 +715,62 @@ impl SystemScanner {
         }
     }
 
-    /// Safely moves a scanned file to Trash **by scan record ID** (never accepts raw paths).
-    pub fn trash_file_by_id(&self, file_id: i64, dry_run: bool) -> AppResult<Value> {
-        let row: Option<(String, i64, i64, i64)> = self.db.with_conn(|conn| {
-            conn.query_row(
-                "SELECT path, allocated_bytes, dev, ino FROM sys_files WHERE id = ?",
-                params![file_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()
-        })?;
-        let Some((path_str, alloc_bytes, dev, ino)) = row else {
-            return Err(AppError::UnknownItemId);
-        };
-        let path = Path::new(&path_str);
-        self.policy.validate_target(path)?;
+    fn is_explorer_protected(&self, path: &Path) -> bool {
+        self.policy
+            .validate_under_roots(path, &self.policy.explorer_trash_roots(), false)
+            .is_err()
+    }
 
+    /// Safely moves a scanned file to Trash **by scan record ID** (never accepts raw paths).
+    /// Enforces narrow `explorer_trash_roots`, requires valid `(dev, ino)` from the scan,
+    /// and requires a matching `preview_id` when `dry_run == false`.
+    pub fn trash_file_by_id(
+        &self,
+        file_id: i64,
+        dry_run: bool,
+        preview_id: Option<&str>,
+    ) -> AppResult<Value> {
         if dry_run {
+            let row: Option<(String, i64, i64, i64, i64)> = self.db.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT path, size_bytes, allocated_bytes, dev, ino FROM sys_files WHERE id = ?",
+                    params![file_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()
+            })?;
+            let Some((path_str, size_bytes, alloc_bytes, dev, ino)) = row else {
+                return Err(AppError::UnknownItemId);
+            };
+            let path = PathBuf::from(&path_str);
+            let allowed_root = self.policy.validate_under_roots(
+                &path,
+                &self.policy.explorer_trash_roots(),
+                false,
+            )?;
+            let Some(scan_id) = FileIdentity::from_scan_row(dev, ino, size_bytes) else {
+                return Err(AppError::ItemChanged(format!(
+                    "{path_str} (missing file identity; please re-scan)"
+                )));
+            };
+            let fresh_id = FileIdentity::from_path_nofollow(&path)?;
+            if fresh_id.is_dir || fresh_id.dev != scan_id.dev || fresh_id.ino != scan_id.ino {
+                return Err(AppError::ItemChanged(path_str));
+            }
+            let pid = Uuid::new_v4().to_string();
+            let preview = ScanPreview {
+                file_id,
+                path: path.clone(),
+                allowed_root,
+                alloc_bytes: alloc_bytes.max(0) as u64,
+                identity: fresh_id,
+            };
+            if let Ok(mut pv) = self.previews.lock() {
+                pv.insert(pid.clone(), preview);
+            }
             return Ok(json!({
                 "dryRun": true,
+                "previewId": pid,
                 "id": file_id,
                 "path": path_str,
                 "sizeBytes": alloc_bytes.max(0),
@@ -730,20 +778,29 @@ impl SystemScanner {
             }));
         }
 
-        let expected = if dev > 0 && ino > 0 {
-            Some(FileIdentity {
-                dev: dev as u64,
-                ino: ino as u64,
-                is_dir: false,
-            })
-        } else {
-            None
+        let Some(pid) = preview_id.filter(|s| !s.trim().is_empty()) else {
+            return Err(AppError::PreviewRequired);
         };
+        let preview = self
+            .previews
+            .lock()
+            .map_err(AppError::from_lock)?
+            .remove(pid)
+            .ok_or(AppError::PreviewRequired)?;
+        if preview.file_id != file_id {
+            return Err(AppError::PreviewMismatch);
+        }
+
+        let path_str = preview.path.display().to_string();
         let id_str = file_id.to_string();
-        match self
-            .policy
-            .safe_delete(path, expected, DeleteMode::Trash, false)
-        {
+        match self.policy.safe_delete_under(
+            &preview.path,
+            &preview.allowed_root,
+            preview.identity,
+            DeleteMode::Trash,
+            false,
+            None,
+        ) {
             Ok(outcome) => {
                 let _ = self.db.with_conn(|c| {
                     c.execute("DELETE FROM sys_files WHERE id = ?", params![file_id])
@@ -752,7 +809,7 @@ impl SystemScanner {
                     "system.trash",
                     Some(&id_str),
                     &outcome.path,
-                    alloc_bytes.max(0) as u64,
+                    preview.alloc_bytes,
                     outcome.bytes_freed,
                     "trash",
                     "ok",
@@ -772,7 +829,7 @@ impl SystemScanner {
                     "system.trash",
                     Some(&id_str),
                     &path_str,
-                    alloc_bytes.max(0) as u64,
+                    preview.alloc_bytes,
                     0,
                     "trash",
                     "error",
@@ -826,7 +883,7 @@ impl SystemScanner {
                             "category": r.get::<_, String>(5)?,
                             "sizeBytes": r.get::<_, i64>(7)?.max(r.get::<_, i64>(6)?),
                             "mtimeMs": r.get::<_, i64>(8)?,
-                            "protected": self.policy.validate_target(Path::new(&path)).is_err(),
+                            "protected": self.is_explorer_protected(Path::new(&path)),
                             "permissions": format_mode(mode as u32),
                         }))
                     })?
@@ -1016,7 +1073,7 @@ impl SystemScanner {
                             "sizeBytes": r.get::<_, i64>(7)?.max(r.get::<_, i64>(6)?),
                             "mtimeMs": r.get::<_, i64>(8)?,
                             "permissions": format_mode(mode as u32),
-                            "protected": self.policy.validate_target(Path::new(&path)).is_err(),
+                            "protected": self.is_explorer_protected(Path::new(&path)),
                         }))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
@@ -1111,7 +1168,7 @@ impl SystemScanner {
                             "sizeBytes": r.get::<_, i64>(6)?.max(r.get::<_, i64>(5)?),
                             "mtimeMs": r.get::<_, i64>(7)?,
                             "permissions": format_mode(mode as u32),
-                            "protected": self.policy.validate_target(Path::new(&path)).is_err(),
+                            "protected": self.is_explorer_protected(Path::new(&path)),
                         }))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
@@ -1205,7 +1262,7 @@ impl SystemScanner {
                     "name": name, "path": full_str, "isDir": true, "isSymlink": is_sym,
                     "sizeBytes": sc.map(|v| v.0), "fileCount": sc.map(|v| v.1),
                     "mtimeMs": mtime_ms, "permissions": perms,
-                    "protected": self.policy.validate_target(&full).is_err(),
+                    "protected": self.is_explorer_protected(&full),
                 }));
             } else if ft.is_file() {
                 let ext = full
@@ -1218,7 +1275,7 @@ impl SystemScanner {
                     "name": name, "path": full_str, "isDir": false, "isSymlink": is_sym,
                     "ext": ext, "category": classify_category(&ext),
                     "sizeBytes": alloc, "mtimeMs": mtime_ms, "permissions": perms,
-                    "protected": self.policy.validate_target(&full).is_err(),
+                    "protected": self.is_explorer_protected(&full),
                 }));
             }
         }
@@ -1314,7 +1371,7 @@ impl SystemScanner {
                             "category": cat,
                             "sizeBytes": sz,
                             "mtimeMs": mtime,
-                            "protected": self.policy.validate_target(Path::new(&p)).is_err(),
+                            "protected": self.is_explorer_protected(Path::new(&p)),
                         }),
                     ))
                 })
@@ -1368,4 +1425,88 @@ fn hash_file_sample(path: &Path, size: u64) -> std::io::Result<String> {
         hasher.update(&buf[..n2]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn make_scanner() -> (TempDir, TempDir, SystemScanner) {
+        let home = TempDir::new().unwrap();
+        let data = TempDir::new().unwrap();
+        let db = Database::open(&data.path().join("scan.db")).unwrap();
+        let policy = SafetyPolicy::new(home.path().to_path_buf(), data.path().to_path_buf());
+        (home, data, SystemScanner::new(db, policy))
+    }
+
+    fn insert_scan_file(scanner: &SystemScanner, path: &Path, dev: i64, ino: i64, sz: i64) -> i64 {
+        scanner
+            .db
+            .with_conn(|c| {
+                c.execute(
+                    "INSERT INTO sys_files (scan_id, path, parent_dir, name, ext, category, size_bytes, allocated_bytes, mtime_ms, uid, mode, dev, ino)
+                     VALUES ('s1', ?, ?, ?, '', 'other', ?, ?, 0, 0, 0, ?, ?)",
+                    params![
+                        path.display().to_string(),
+                        path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+                        path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                        sz,
+                        sz,
+                        dev,
+                        ino
+                    ],
+                )?;
+                Ok(c.last_insert_rowid())
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn refuses_trash_outside_narrow_explorer_roots() {
+        let (home, _data, scanner) = make_scanner();
+        let docs = home.path().join("Documents");
+        fs::create_dir(&docs).unwrap();
+        let f = docs.join("thesis.pdf");
+        fs::write(&f, b"keep").unwrap();
+        let meta = fs::symlink_metadata(&f).unwrap();
+        let id = insert_scan_file(&scanner, &f, meta.dev() as i64, meta.ino() as i64, 4);
+
+        let res = scanner.trash_file_by_id(id, true, None);
+        assert!(matches!(res, Err(AppError::OutsideAllowlist(_))));
+    }
+
+    #[test]
+    fn refuses_trash_when_scan_row_missing_identity() {
+        let (home, _data, scanner) = make_scanner();
+        let dl = home.path().join("Downloads");
+        fs::create_dir(&dl).unwrap();
+        let f = dl.join("legacy.bin");
+        fs::write(&f, b"keep").unwrap();
+        let id = insert_scan_file(&scanner, &f, 0, 0, 4);
+
+        let res = scanner.trash_file_by_id(id, true, None);
+        assert!(matches!(res, Err(AppError::ItemChanged(_))));
+    }
+
+    #[test]
+    fn requires_preview_id_and_refuses_mismatch() {
+        let (home, _data, scanner) = make_scanner();
+        let dl = home.path().join("Downloads");
+        fs::create_dir(&dl).unwrap();
+        let f = dl.join("sample.bin");
+        fs::write(&f, b"hello").unwrap();
+        let meta = fs::symlink_metadata(&f).unwrap();
+        let id = insert_scan_file(&scanner, &f, meta.dev() as i64, meta.ino() as i64, 5);
+
+        let no_preview = scanner.trash_file_by_id(id, false, None);
+        assert!(matches!(no_preview, Err(AppError::PreviewRequired)));
+
+        let dry = scanner.trash_file_by_id(id, true, None).unwrap();
+        let pid = dry["previewId"].as_str().unwrap().to_string();
+
+        let mismatch = scanner.trash_file_by_id(id + 999, false, Some(&pid));
+        assert!(matches!(mismatch, Err(AppError::PreviewMismatch)));
+        assert!(f.exists(), "file must remain intact on preview mismatch");
+    }
 }

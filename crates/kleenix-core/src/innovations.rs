@@ -1,11 +1,15 @@
 use crate::cleaner::JunkCleaner;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
-use crate::safety::{allocated_bytes, DeleteMode, FileIdentity, SafetyPolicy};
+use crate::process::run_cmd_with_timeout;
+use crate::safety::{
+    allocated_bytes, DeleteMode, FileIdentity, SafetyPolicy, GLOBAL_OR_EDITOR_SKIP_DIRS,
+};
 use crate::scanner::SystemScanner;
 use crate::telemetry::TelemetryService;
 use chrono::{DateTime, Utc};
 use jwalk::WalkDir;
+use regex_lite::Regex;
 use rusqlite::params;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -14,7 +18,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 const MODEL_EXTS: &[&str] = &[
@@ -26,6 +30,7 @@ const MODEL_EXTS: &[&str] = &[
     ".onnx",
     ".weights",
 ];
+
 const REBUILDABLE_DIRS: &[&str] = &[
     "node_modules",
     ".venv",
@@ -42,24 +47,57 @@ const REBUILDABLE_DIRS: &[&str] = &[
     "dist",
     "build",
 ];
-const PROJECT_MARKERS: &[&str] = &[
-    "package.json",
-    "pyproject.toml",
-    "requirements.txt",
-    "Cargo.toml",
-    "go.mod",
-    "pom.xml",
-    "composer.json",
-    "Gemfile",
-    ".git",
-];
+
+/// Required project marker files for each rebuildable folder name.
+/// `.git` alone is **never** sufficient to treat a folder as safely rebuildable.
+fn required_markers_for(dir_name: &str) -> &'static [&'static str] {
+    match dir_name {
+        "node_modules" | ".next" | ".nuxt" | ".turbo" | ".parcel-cache" => &["package.json"],
+        "target" => &["Cargo.toml", "pom.xml"],
+        "dist" | "build" => &["package.json", "Cargo.toml", "pyproject.toml", "go.mod"],
+        ".venv" | "venv" | "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => &[
+            "pyproject.toml",
+            "requirements.txt",
+            "setup.py",
+            "setup.cfg",
+        ],
+        _ => &[],
+    }
+}
+
+/// Folders that must be moved to Trash (reversible) rather than permanently unlinked.
+fn graveyard_delete_mode(dir_name: &str) -> DeleteMode {
+    match dir_name {
+        "dist" | "build" | ".venv" | "venv" => DeleteMode::Trash,
+        _ => DeleteMode::Permanent,
+    }
+}
 
 #[derive(Clone, Debug)]
-struct IndexedTarget {
+enum ModelKind {
+    HfRepoFolder { allowed_root: PathBuf },
+    StandaloneFile { allowed_root: PathBuf },
+    OllamaModel { model_ref: String },
+}
+
+#[derive(Clone, Debug)]
+struct IndexedModel {
     id: String,
     path: PathBuf,
     size_bytes: u64,
+    identity: Option<FileIdentity>,
+    kind: ModelKind,
+}
+
+#[derive(Clone, Debug)]
+struct IndexedArtifact {
+    id: String,
+    name: String,
+    path: PathBuf,
+    project_dir: PathBuf,
+    size_bytes: u64,
     identity: FileIdentity,
+    mode: DeleteMode,
 }
 
 #[derive(Clone)]
@@ -70,8 +108,10 @@ pub struct InnovationsService {
     cleaner: JunkCleaner,
     policy: SafetyPolicy,
     home: PathBuf,
-    graveyard_index: Arc<Mutex<HashMap<String, IndexedTarget>>>,
-    model_index: Arc<Mutex<HashMap<String, IndexedTarget>>>,
+    graveyard_index: Arc<Mutex<HashMap<String, IndexedArtifact>>>,
+    graveyard_previews: Arc<Mutex<HashMap<String, HashMap<String, IndexedArtifact>>>>,
+    model_index: Arc<Mutex<HashMap<String, IndexedModel>>>,
+    model_previews: Arc<Mutex<HashMap<String, IndexedModel>>>,
     last_graveyard: Arc<Mutex<Option<Value>>>,
 }
 
@@ -93,14 +133,16 @@ impl InnovationsService {
             policy,
             home,
             graveyard_index: Arc::new(Mutex::new(HashMap::new())),
+            graveyard_previews: Arc::new(Mutex::new(HashMap::new())),
             model_index: Arc::new(Mutex::new(HashMap::new())),
+            model_previews: Arc::new(Mutex::new(HashMap::new())),
             last_graveyard: Arc::new(Mutex::new(None)),
         }
     }
 
-    fn make_id(p: &Path) -> String {
+    fn make_id(s: &[u8]) -> String {
         let mut h = Sha256::new();
-        h.update(p.as_os_str().as_encoded_bytes());
+        h.update(s);
         hex::encode(h.finalize())[..16].to_string()
     }
 
@@ -319,7 +361,156 @@ impl InnovationsService {
             .unwrap_or(0);
         let gpu_vram_bytes = gpu_vram_mb * 1_048_576;
 
-        type RawModelEntry = (
+        let mut new_idx: HashMap<String, IndexedModel> = HashMap::new();
+        let mut models: Vec<Value> = Vec::new();
+        let (mut fits_count, mut offload_count, mut too_large_count, mut dup_count) = (0, 0, 0, 0);
+        let mut total_bytes: u64 = 0;
+
+        let mut push_model = |id: String,
+                              name: String,
+                              parent_dir: String,
+                              path: PathBuf,
+                              ext: String,
+                              format: &str,
+                              sz: u64,
+                              mtime_ms: i64,
+                              shared_link: bool,
+                              is_dup: bool,
+                              delete_mode: &str,
+                              permanent_warning: Option<&str>,
+                              source: &str,
+                              identity: Option<FileIdentity>,
+                              kind: ModelKind,
+                              protected: bool| {
+            let fit = compute_vram_fit(sz, gpu_vram_bytes, ram_total);
+            match fit["status"].as_str() {
+                Some("fits") => fits_count += 1,
+                Some("offload") => offload_count += 1,
+                Some("too_large") => too_large_count += 1,
+                _ => {}
+            }
+            if is_dup {
+                dup_count += 1;
+            }
+            if !shared_link {
+                total_bytes = total_bytes.saturating_add(sz);
+            }
+            let ps = path.to_string_lossy().to_string();
+            new_idx.insert(
+                id.clone(),
+                IndexedModel {
+                    id: id.clone(),
+                    path,
+                    size_bytes: sz,
+                    identity,
+                    kind,
+                },
+            );
+            models.push(json!({
+                "id": id,
+                "path": ps,
+                "parentDir": parent_dir,
+                "name": name,
+                "ext": ext,
+                "format": format,
+                "source": source,
+                "deleteMode": delete_mode,
+                "warning": permanent_warning,
+                "sizeBytes": sz,
+                "mtimeMs": mtime_ms,
+                "lastUsedApprox": true,
+                "sharedFile": shared_link,
+                "fit": fit,
+                "isDuplicate": is_dup,
+                "protected": protected,
+            }));
+        };
+
+        // 1. Hugging Face Hub: act ONLY on whole `models--*` directories under ~/.cache/huggingface/hub
+        //    (never individual files, never ~/.cache/huggingface/token or stored_tokens).
+        let hf_hub = self.policy.hf_hub_root();
+        if let Ok(ents) = fs::read_dir(&hf_hub) {
+            for ent in ents.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                if !name.starts_with("models--") {
+                    continue;
+                }
+                let p = ent.path();
+                if self.policy.validate_under_root(&p, &hf_hub, false).is_err() {
+                    continue;
+                }
+                let Ok(identity) = FileIdentity::from_path_nofollow(&p) else {
+                    continue;
+                };
+                if !identity.is_dir {
+                    continue;
+                }
+                let (sz, _files) = dir_size_allocated_quick(&p, identity.dev, 50_000);
+                if sz == 0 {
+                    continue;
+                }
+                let display_name = name
+                    .strip_prefix("models--")
+                    .unwrap_or(&name)
+                    .replace("--", "/");
+                let mtime_ms = fs::symlink_metadata(&p)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let id = Self::make_id(p.as_os_str().as_encoded_bytes());
+                push_model(
+                    id,
+                    display_name,
+                    hf_hub.to_string_lossy().to_string(),
+                    p,
+                    String::new(),
+                    "Hugging Face Hub (repo folder)",
+                    sz,
+                    mtime_ms,
+                    false,
+                    false,
+                    "trash",
+                    None,
+                    "huggingface",
+                    Some(identity),
+                    ModelKind::HfRepoFolder {
+                        allowed_root: hf_hub.clone(),
+                    },
+                    false,
+                );
+            }
+        }
+
+        // 2. Ollama models: read manifests only, NEVER delete raw blobs directly.
+        //    Removal executes `ollama rm <model_ref>` (permanent, skips Trash).
+        let ollama_models_root = self.home.join(".ollama/models");
+        for (model_ref, manifest_path, sz, mtime_ms) in list_ollama_models(&ollama_models_root) {
+            let id = Self::make_id(format!("ollama:{model_ref}").as_bytes());
+            push_model(
+                id,
+                model_ref.clone(),
+                ollama_models_root.to_string_lossy().to_string(),
+                manifest_path,
+                String::new(),
+                "Ollama (manifest)",
+                sz,
+                mtime_ms,
+                false,
+                false,
+                "ollama_rm",
+                Some("Removes this Ollama model permanently using 'ollama rm' (skips Trash)."),
+                "ollama",
+                None,
+                ModelKind::OllamaModel { model_ref },
+                false,
+            );
+        }
+
+        // 3. Standalone local model files under narrow explicit roots (never HF hub or Ollama)
+        type RawModelFile = (
+            PathBuf,
             PathBuf,
             String,
             String,
@@ -329,157 +520,110 @@ impl InnovationsService {
             FileIdentity,
             bool,
         );
-        let mut raw_models: HashMap<String, RawModelEntry> = HashMap::new();
+        let mut raw_files: Vec<RawModelFile> = Vec::new();
         let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
-
-        let skip_dirs: HashSet<&str> = [
-            "node_modules",
-            ".git",
-            ".npm",
-            ".cargo",
-            ".nvm",
-            "snap",
-            ".mozilla",
-            ".config",
-            "google-chrome",
-            "chromium",
-            "BraveSoftware",
-            "thumbnails",
-            "mesa_shader_cache",
-            "ComputeCache",
-            "__pycache__",
-            "target",
-        ]
-        .into_iter()
-        .collect();
-        let data_clone = self.policy.kleenix_data_dir.clone();
-
-        for ent in WalkDir::new(&self.home)
-            .max_depth(9)
-            .skip_hidden(false)
-            .follow_links(false)
-            .process_read_dir(move |_depth, _path, _state, children| {
-                children.retain(|res| {
-                    let Ok(e) = res else { return false };
-                    if !e.file_type.is_dir() {
-                        return true;
-                    }
-                    if e.path().starts_with(&data_clone) {
-                        return false;
-                    }
-                    let n = e.file_name.to_string_lossy();
-                    !skip_dirs.contains(n.as_ref())
-                });
-            })
-            .into_iter()
-            .flatten()
-        {
-            if ent.file_type.is_symlink() || !ent.file_type.is_file() {
+        for root in self.policy.standalone_model_roots() {
+            if !root.exists() {
                 continue;
             }
-            let p = ent.path();
-            let ext = p
-                .extension()
-                .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
-                .unwrap_or_default();
-            if !MODEL_EXTS.contains(&ext.as_str()) {
-                continue;
+            for ent in WalkDir::new(&root)
+                .max_depth(7)
+                .skip_hidden(false)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+            {
+                if ent.file_type.is_symlink() || !ent.file_type.is_file() {
+                    continue;
+                }
+                let p = ent.path();
+                if self.policy.validate_under_root(&p, &root, false).is_err() {
+                    continue;
+                }
+                let ext = p
+                    .extension()
+                    .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+                    .unwrap_or_default();
+                if !MODEL_EXTS.contains(&ext.as_str()) {
+                    continue;
+                }
+                let Ok(meta) = ent.metadata() else { continue };
+                let sz = allocated_bytes(meta.blocks() as i64, meta.size() as i64);
+                if sz < 20_971_520 {
+                    continue;
+                }
+                let Ok(identity) = FileIdentity::from_path_nofollow(&p) else {
+                    continue;
+                };
+                let shared_link = !seen_inodes.insert((meta.dev(), meta.ino()));
+                let parent = p
+                    .parent()
+                    .map(|pp| pp.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let mtime_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                raw_files.push((
+                    p,
+                    root.clone(),
+                    parent,
+                    name,
+                    ext,
+                    sz,
+                    mtime_ms,
+                    identity,
+                    shared_link,
+                ));
             }
-            let Ok(meta) = ent.metadata() else { continue };
-            let sz = allocated_bytes(meta.blocks() as i64, meta.size() as i64);
-            if sz < 20_971_520 {
-                continue;
-            }
-            let shared_link = !seen_inodes.insert((meta.dev(), meta.ino()));
-            let identity = FileIdentity {
-                dev: meta.dev(),
-                ino: meta.ino(),
-                is_dir: false,
-            };
-            let ps = p.to_string_lossy().to_string();
-            let parent = p
-                .parent()
-                .map(|pp| pp.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let mtime_ms = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            raw_models.insert(
-                ps,
-                (p, parent, name, ext, sz, mtime_ms, identity, shared_link),
-            );
         }
-
-        let mut rows: Vec<_> = raw_models.into_iter().collect();
-        rows.sort_by_key(|(_, r)| std::cmp::Reverse(r.4));
 
         let mut size_count: HashMap<u64, usize> = HashMap::new();
         let mut name_count: HashMap<String, usize> = HashMap::new();
-        for (_, r) in &rows {
-            *size_count.entry(r.4).or_insert(0) += 1;
-            *name_count.entry(r.2.to_lowercase()).or_insert(0) += 1;
+        for r in &raw_files {
+            *size_count.entry(r.5).or_insert(0) += 1;
+            *name_count.entry(r.3.to_lowercase()).or_insert(0) += 1;
         }
-
-        let mut new_idx = HashMap::new();
-        let mut models = Vec::new();
-        let (mut fits_count, mut offload_count, mut too_large_count, mut dup_count) = (0, 0, 0, 0);
-        let mut total_bytes: u64 = 0;
-
-        for (ps, (pb, parent, name, ext, sz, mtime_ms, identity, shared_link)) in rows {
-            let id = Self::make_id(&pb);
-            new_idx.insert(
-                id.clone(),
-                IndexedTarget {
-                    id: id.clone(),
-                    path: pb.clone(),
-                    size_bytes: sz,
-                    identity,
-                },
-            );
-            let fit = compute_vram_fit(sz, gpu_vram_bytes, ram_total);
-            match fit["status"].as_str() {
-                Some("fits") => fits_count += 1,
-                Some("offload") => offload_count += 1,
-                Some("too_large") => too_large_count += 1,
-                _ => {}
-            }
+        for (pb, root, parent, name, ext, sz, mtime_ms, identity, shared_link) in raw_files {
+            let id = Self::make_id(pb.as_os_str().as_encoded_bytes());
             let is_dup = !shared_link
                 && ((sz >= 50 * 1_048_576 && *size_count.get(&sz).unwrap_or(&0) > 1)
                     || (sz >= 50 * 1_048_576
                         && name.len() > 10
                         && *name_count.get(&name.to_lowercase()).unwrap_or(&0) > 1));
-            if is_dup {
-                dup_count += 1;
-            }
-            if !shared_link {
-                total_bytes += sz;
-            }
-            models.push(json!({
-                "id": id,
-                "path": ps,
-                "parentDir": parent,
-                "name": name,
-                "ext": ext,
-                "format": detect_model_format(&name, &ext),
-                "sizeBytes": sz,
-                "mtimeMs": mtime_ms,
-                "lastUsedApprox": true,
-                "sharedFile": shared_link,
-                "fit": fit,
-                "isDuplicate": is_dup,
-                "protected": self.policy.validate_target(&pb).is_err(),
-            }));
+            push_model(
+                id,
+                name.clone(),
+                parent,
+                pb,
+                ext.clone(),
+                detect_model_format(&name, &ext),
+                sz,
+                mtime_ms,
+                shared_link,
+                is_dup,
+                "trash",
+                None,
+                "file",
+                Some(identity),
+                ModelKind::StandaloneFile { allowed_root: root },
+                false,
+            );
         }
+
+        models.sort_by(|a, b| b["sizeBytes"].as_u64().cmp(&a["sizeBytes"].as_u64()));
 
         if let Ok(mut g) = self.model_index.lock() {
             *g = new_idx;
+        }
+        if let Ok(mut pv) = self.model_previews.lock() {
+            pv.clear();
         }
 
         json!({
@@ -504,62 +648,207 @@ impl InnovationsService {
         })
     }
 
-    /// Safely moves an indexed AI model to Trash by ID (never raw path).
-    pub fn trash_model(&self, model_id: &str, dry_run: bool) -> AppResult<Value> {
+    /// Safely previews or removes an indexed AI model by ID (never raw paths).
+    /// HF models are trashed as whole `models--*` folders; Ollama models are removed
+    /// via `ollama rm` after explicit permanent-removal preview confirmation.
+    pub fn trash_model(
+        &self,
+        model_id: &str,
+        dry_run: bool,
+        preview_id: Option<&str>,
+    ) -> AppResult<Value> {
+        if dry_run {
+            let mut item = self
+                .model_index
+                .lock()
+                .map_err(AppError::from_lock)?
+                .get(model_id)
+                .cloned()
+                .ok_or(AppError::UnknownItemId)?;
+            let path_str = item.path.display().to_string();
+            let (mode_str, warning) = match &item.kind {
+                ModelKind::OllamaModel { model_ref } => {
+                    if !is_valid_ollama_ref(model_ref) {
+                        return Err(AppError::SafetyBlocked(format!(
+                            "Invalid Ollama model reference: {model_ref}"
+                        )));
+                    }
+                    (
+                        "ollama_rm",
+                        Some(format!(
+                            "This permanently removes Ollama model '{model_ref}' via 'ollama rm' (skips Trash)."
+                        )),
+                    )
+                }
+                ModelKind::HfRepoFolder { allowed_root } => {
+                    self.policy
+                        .validate_under_root(&item.path, allowed_root, false)?;
+                    let fresh = FileIdentity::from_path_nofollow(&item.path)?;
+                    if !fresh.is_dir {
+                        return Err(AppError::ItemChanged(path_str));
+                    }
+                    item.identity = Some(fresh);
+                    ("trash", None)
+                }
+                ModelKind::StandaloneFile { allowed_root } => {
+                    self.policy
+                        .validate_under_root(&item.path, allowed_root, false)?;
+                    let fresh = FileIdentity::from_path_nofollow(&item.path)?;
+                    if fresh.is_dir {
+                        return Err(AppError::ItemChanged(path_str));
+                    }
+                    item.identity = Some(fresh);
+                    ("trash", None)
+                }
+            };
+            let pid = Uuid::new_v4().to_string();
+            if let Ok(mut pv) = self.model_previews.lock() {
+                pv.insert(pid.clone(), item.clone());
+            }
+            return Ok(json!({
+                "dryRun": true,
+                "previewId": pid,
+                "id": model_id,
+                "path": path_str,
+                "sizeBytes": item.size_bytes,
+                "mode": mode_str,
+                "warning": warning,
+            }));
+        }
+
+        let Some(pid) = preview_id.filter(|s| !s.trim().is_empty()) else {
+            return Err(AppError::PreviewRequired);
+        };
         let item = self
-            .model_index
+            .model_previews
             .lock()
             .map_err(AppError::from_lock)?
-            .get(model_id)
-            .cloned()
-            .ok_or(AppError::UnknownItemId)?;
-        let path_str = item.path.display().to_string();
-        if dry_run {
-            self.policy.validate_target(&item.path)?;
-            return Ok(
-                json!({ "dryRun": true, "id": model_id, "path": path_str, "sizeBytes": item.size_bytes, "mode": "trash" }),
-            );
+            .remove(pid)
+            .ok_or(AppError::PreviewRequired)?;
+        if item.id != model_id {
+            return Err(AppError::PreviewMismatch);
         }
-        match self
-            .policy
-            .safe_delete(&item.path, Some(item.identity), DeleteMode::Trash, false)
-        {
-            Ok(outcome) => {
-                self.db.log_deletion(
-                    "model.trash",
-                    Some(model_id),
-                    &outcome.path,
-                    item.size_bytes,
-                    outcome.bytes_freed,
-                    "trash",
-                    "ok",
-                    None,
-                );
-                if let Ok(mut g) = self.model_index.lock() {
-                    g.remove(model_id);
+
+        let path_str = item.path.display().to_string();
+        match &item.kind {
+            ModelKind::OllamaModel { model_ref } => {
+                if !is_valid_ollama_ref(model_ref) {
+                    return Err(AppError::SafetyBlocked(format!(
+                        "Invalid Ollama model reference: {model_ref}"
+                    )));
                 }
-                Ok(
-                    json!({ "ok": true, "id": model_id, "path": outcome.path, "bytesFreed": outcome.bytes_freed, "mode": "trash" }),
-                )
+                match run_cmd_with_timeout("ollama", &["rm", model_ref], Duration::from_secs(30)) {
+                    Ok(out) if out.success => {
+                        self.db.log_deletion(
+                            "model.ollama_rm",
+                            Some(model_id),
+                            model_ref,
+                            item.size_bytes,
+                            item.size_bytes,
+                            "ollama_rm",
+                            "ok",
+                            None,
+                        );
+                        if let Ok(mut g) = self.model_index.lock() {
+                            g.remove(model_id);
+                        }
+                        Ok(json!({
+                            "ok": true,
+                            "id": model_id,
+                            "path": model_ref,
+                            "bytesFreed": item.size_bytes,
+                            "mode": "ollama_rm",
+                        }))
+                    }
+                    Ok(out) => {
+                        let msg = if out.stderr.trim().is_empty() {
+                            format!("ollama rm failed (exit {:?})", out.code)
+                        } else {
+                            out.stderr.trim().to_string()
+                        };
+                        self.db.log_deletion(
+                            "model.ollama_rm",
+                            Some(model_id),
+                            model_ref,
+                            item.size_bytes,
+                            0,
+                            "ollama_rm",
+                            "error",
+                            Some(&msg),
+                        );
+                        Err(AppError::InvalidInput(msg))
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        self.db.log_deletion(
+                            "model.ollama_rm",
+                            Some(model_id),
+                            model_ref,
+                            item.size_bytes,
+                            0,
+                            "ollama_rm",
+                            "error",
+                            Some(&msg),
+                        );
+                        Err(e)
+                    }
+                }
             }
-            Err(e) => {
-                let msg = e.to_string();
-                self.db.log_deletion(
-                    "model.trash",
-                    Some(model_id),
-                    &path_str,
-                    item.size_bytes,
-                    0,
-                    "trash",
-                    "error",
-                    Some(&msg),
-                );
-                Err(e)
+            ModelKind::HfRepoFolder { allowed_root }
+            | ModelKind::StandaloneFile { allowed_root } => {
+                let Some(expected) = item.identity else {
+                    return Err(AppError::ItemChanged(path_str));
+                };
+                match self.policy.safe_delete_under(
+                    &item.path,
+                    allowed_root,
+                    expected,
+                    DeleteMode::Trash,
+                    false,
+                    None,
+                ) {
+                    Ok(outcome) => {
+                        self.db.log_deletion(
+                            "model.trash",
+                            Some(model_id),
+                            &outcome.path,
+                            item.size_bytes,
+                            outcome.bytes_freed,
+                            "trash",
+                            "ok",
+                            None,
+                        );
+                        if let Ok(mut g) = self.model_index.lock() {
+                            g.remove(model_id);
+                        }
+                        Ok(json!({
+                            "ok": true,
+                            "id": model_id,
+                            "path": outcome.path,
+                            "bytesFreed": outcome.bytes_freed,
+                            "mode": "trash",
+                        }))
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        self.db.log_deletion(
+                            "model.trash",
+                            Some(model_id),
+                            &path_str,
+                            item.size_bytes,
+                            0,
+                            "trash",
+                            "error",
+                            Some(&msg),
+                        );
+                        Err(e)
+                    }
+                }
             }
         }
     }
 
-    // ---------- 3. STALE PROJECT FINDER (with rebuild commands) ----------
+    // ---------- 3. STALE PROJECT FINDER (strict markers, git-tracked guard, Trash for dist/build/venv) ----------
     pub fn last_graveyard(&self) -> Option<Value> {
         self.last_graveyard.lock().ok().and_then(|g| g.clone())
     }
@@ -568,13 +857,21 @@ impl InnovationsService {
         let started = Instant::now();
         let mut new_index = HashMap::new();
         let mut projects = Vec::new();
-        let markers: HashSet<&str> = PROJECT_MARKERS.iter().copied().collect();
         let rebuild: HashSet<&str> = REBUILDABLE_DIRS.iter().copied().collect();
+        let skip_dirs: HashSet<&str> = GLOBAL_OR_EDITOR_SKIP_DIRS.iter().copied().collect();
         let mut stack: Vec<(PathBuf, usize)> = vec![(self.home.clone(), 0)];
         let mut walked = 0usize;
+        let mut truncated = false;
 
         while let Some((dir, depth)) = stack.pop() {
-            if depth > 5 || walked >= 12_000 || dir.starts_with(&self.policy.kleenix_data_dir) {
+            if depth > 5 || dir.starts_with(&self.policy.kleenix_data_dir) {
+                continue;
+            }
+            if walked >= 12_000 {
+                truncated = true;
+                break;
+            }
+            if is_inside_global_or_editor_dir(&self.home, &dir) {
                 continue;
             }
             walked += 1;
@@ -591,41 +888,78 @@ impl InnovationsService {
                 }
             }
             let dir_str = dir.to_string_lossy();
-            let is_proj = depth >= 1
-                && markers.iter().any(|m| names.contains(*m))
+            let has_code_marker = depth >= 1
+                && [
+                    "package.json",
+                    "Cargo.toml",
+                    "pom.xml",
+                    "pyproject.toml",
+                    "requirements.txt",
+                    "setup.py",
+                    "setup.cfg",
+                    "go.mod",
+                ]
+                .iter()
+                .any(|m| names.contains(*m))
                 && !dir_str.contains("/node_modules/")
                 && !dir_str.contains("/.venv/");
 
-            if is_proj {
+            if has_code_marker {
                 let mut artifacts = Vec::new();
                 for (name, p, is_dir, is_sym) in &entries {
-                    if !*is_dir
-                        || *is_sym
-                        || !rebuild.contains(name.as_str())
-                        || self.policy.validate_target(p).is_err()
-                    {
+                    if !*is_dir || *is_sym || !rebuild.contains(name.as_str()) {
+                        continue;
+                    }
+                    // Strict marker match per artifact folder (`.git` alone is NEVER enough!)
+                    let req_markers = required_markers_for(name);
+                    if !req_markers.iter().any(|m| names.contains(*m)) {
+                        continue;
+                    }
+                    if self.policy.validate_scoped_artifact(p, &dir).is_err() {
                         continue;
                     }
                     let Ok(identity) = FileIdentity::from_path_nofollow(p) else {
                         continue;
                     };
+                    if !identity.is_dir {
+                        continue;
+                    }
+                    // Refuse folders containing git-tracked files (fail closed if git check fails)
+                    if check_git_tracked_files(&dir, name).is_err() {
+                        continue;
+                    }
                     let (bytes, files) = dir_size_allocated_quick(p, identity.dev, 25_000);
                     if bytes >= 512 * 1024 {
-                        let id = Self::make_id(p);
+                        let id = Self::make_id(p.as_os_str().as_encoded_bytes());
                         let ps = p.to_string_lossy().to_string();
                         let rebuild_cmd = rebuild_command_for(name);
+                        let mode = graveyard_delete_mode(name);
+                        let mode_str = if mode == DeleteMode::Trash {
+                            "trash"
+                        } else {
+                            "permanent"
+                        };
                         new_index.insert(
                             id.clone(),
-                            IndexedTarget {
+                            IndexedArtifact {
                                 id: id.clone(),
+                                name: name.clone(),
                                 path: p.clone(),
+                                project_dir: dir.clone(),
                                 size_bytes: bytes,
                                 identity,
+                                mode,
                             },
                         );
                         artifacts.push(json!({
-                            "id": id, "name": name, "path": ps, "projectPath": dir_str.to_string(),
-                            "sizeBytes": bytes, "fileCount": files, "rebuildCmd": rebuild_cmd,
+                            "id": id,
+                            "name": name,
+                            "path": ps,
+                            "projectPath": dir_str.to_string(),
+                            "sizeBytes": bytes,
+                            "fileCount": files,
+                            "deleteMode": mode_str,
+                            "rebuildCmd": rebuild_cmd,
                         }));
                     }
                 }
@@ -641,11 +975,17 @@ impl InnovationsService {
                     if names.contains("package.json") {
                         stack_tags.push("Node.js");
                     }
-                    if names.contains("pyproject.toml") || names.contains("requirements.txt") {
+                    if names.contains("pyproject.toml")
+                        || names.contains("requirements.txt")
+                        || names.contains("setup.py")
+                    {
                         stack_tags.push("Python");
                     }
                     if names.contains("Cargo.toml") {
                         stack_tags.push("Rust");
+                    }
+                    if names.contains("pom.xml") {
+                        stack_tags.push("Java");
                     }
                     if names.contains("go.mod") {
                         stack_tags.push("Go");
@@ -678,6 +1018,7 @@ impl InnovationsService {
                             && !is_sym
                             && !name.starts_with('.')
                             && !rebuild.contains(name.as_str())
+                            && !skip_dirs.contains(name.as_str())
                         {
                             stack.push((p, depth + 1));
                         }
@@ -690,10 +1031,13 @@ impl InnovationsService {
                 if !is_dir || is_sym {
                     continue;
                 }
-                if depth == 0 && (name.starts_with('.') || name == "snap") {
+                if depth == 0 && (name.starts_with('.') || skip_dirs.contains(name.as_str())) {
                     continue;
                 }
-                if rebuild.contains(name.as_str()) || name == ".git" {
+                if rebuild.contains(name.as_str())
+                    || name == ".git"
+                    || skip_dirs.contains(name.as_str())
+                {
                     continue;
                 }
                 stack.push((p, depth + 1));
@@ -712,11 +1056,15 @@ impl InnovationsService {
         if let Ok(mut idx) = self.graveyard_index.lock() {
             *idx = new_index;
         }
+        if let Ok(mut pv) = self.graveyard_previews.lock() {
+            pv.clear();
+        }
         let result = json!({
             "scannedAt": Utc::now().to_rfc3339(),
             "durationMs": started.elapsed().as_millis() as u64,
             "projectCount": projects.len(),
             "totalReclaimableBytes": total_reclaim,
+            "truncated": truncated,
             "projects": projects,
         });
         if let Ok(mut g) = self.last_graveyard.lock() {
@@ -725,7 +1073,15 @@ impl InnovationsService {
         result
     }
 
-    pub fn clean_graveyard(&self, ids: &[String], dry_run: bool) -> AppResult<Value> {
+    /// Previews or cleans rebuildable project folders by ID.
+    /// Re-verifies project marker, global/editor exclusion, git-tracked files, and
+    /// `preview_id` snapshot identity right before deleting.
+    pub fn clean_graveyard(
+        &self,
+        ids: &[String],
+        dry_run: bool,
+        preview_id: Option<&str>,
+    ) -> AppResult<Value> {
         if ids.is_empty() {
             return Err(AppError::InvalidInput(
                 "Select at least one rebuildable folder to clean.".to_string(),
@@ -736,54 +1092,140 @@ impl InnovationsService {
         let mut cleaned_count: u64 = 0;
         let mut errors = Vec::new();
         let mut preview = Vec::new();
-        let removed: HashSet<&str> = ids.iter().map(String::as_str).collect();
 
+        if dry_run {
+            let mut snap: HashMap<String, IndexedArtifact> = HashMap::new();
+            for id in ids {
+                let item = self
+                    .graveyard_index
+                    .lock()
+                    .map_err(AppError::from_lock)?
+                    .get(id)
+                    .cloned();
+                let Some(mut item) = item else {
+                    errors.push(
+                        json!({ "id": id, "path": "", "error": AppError::UnknownItemId.to_string() }),
+                    );
+                    continue;
+                };
+                let ps = item.path.display().to_string();
+                if !rebuild.contains(item.name.as_str()) {
+                    errors.push(json!({ "id": id, "path": ps, "error": "Not a recognized rebuildable directory" }));
+                    continue;
+                }
+                if !required_markers_for(&item.name)
+                    .iter()
+                    .any(|m| item.project_dir.join(m).exists())
+                {
+                    errors.push(json!({ "id": id, "path": ps, "error": "Matching project marker is missing" }));
+                    continue;
+                }
+                if let Err(e) = check_git_tracked_files(&item.project_dir, &item.name) {
+                    errors.push(json!({ "id": id, "path": ps, "error": e.to_string() }));
+                    continue;
+                }
+                let valid = self
+                    .policy
+                    .validate_scoped_artifact(&item.path, &item.project_dir)
+                    .and_then(|_| FileIdentity::from_path_nofollow(&item.path));
+                match valid {
+                    Ok(fresh) => {
+                        if fresh.dev != item.identity.dev
+                            || fresh.ino != item.identity.ino
+                            || !fresh.is_dir
+                        {
+                            errors.push(json!({ "id": id, "path": ps, "error": AppError::ItemChanged(ps).to_string() }));
+                            continue;
+                        }
+                        item.identity = fresh;
+                        let mode_str = if item.mode == DeleteMode::Trash {
+                            "trash"
+                        } else {
+                            "permanent"
+                        };
+                        snap.insert(item.id.clone(), item.clone());
+                        preview.push(json!({
+                            "id": item.id,
+                            "path": ps,
+                            "sizeBytes": item.size_bytes,
+                            "mode": mode_str,
+                        }));
+                    }
+                    Err(e) => errors.push(json!({ "id": id, "path": ps, "error": e.to_string() })),
+                }
+            }
+            let pid = Uuid::new_v4().to_string();
+            if let Ok(mut pv) = self.graveyard_previews.lock() {
+                pv.insert(pid.clone(), snap);
+            }
+            return Ok(json!({
+                "dryRun": true,
+                "previewId": pid,
+                "preview": preview,
+                "freedBytes": 0,
+                "cleanedCount": 0,
+                "errors": errors,
+                "updatedScan": self.last_graveyard(),
+            }));
+        }
+
+        let Some(pid) = preview_id.filter(|s| !s.trim().is_empty()) else {
+            return Err(AppError::PreviewRequired);
+        };
+        let approved = self
+            .graveyard_previews
+            .lock()
+            .map_err(AppError::from_lock)?
+            .remove(pid)
+            .ok_or(AppError::PreviewRequired)?;
+
+        let removed: HashSet<&str> = ids.iter().map(String::as_str).collect();
         for id in ids {
-            let item = self
-                .graveyard_index
-                .lock()
-                .map_err(AppError::from_lock)?
-                .get(id)
-                .cloned();
-            let Some(item) = item else {
+            let Some(item) = approved.get(id) else {
                 errors.push(
-                    json!({ "id": id, "path": "", "error": AppError::UnknownItemId.to_string() }),
+                    json!({ "id": id, "path": "", "error": AppError::PreviewMismatch.to_string() }),
                 );
                 continue;
             };
-            let base = item
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
             let ps = item.path.display().to_string();
-            if !rebuild.contains(base.as_str()) {
-                errors.push(json!({ "id": id, "path": ps, "error": "Not a recognized rebuildable directory" }));
+            let mode_str = if item.mode == DeleteMode::Trash {
+                "trash"
+            } else {
+                "permanent"
+            };
+            if let Err(e) = check_git_tracked_files(&item.project_dir, &item.name) {
+                let msg = e.to_string();
+                self.db.log_deletion(
+                    "graveyard.clean",
+                    Some(id),
+                    &ps,
+                    item.size_bytes,
+                    0,
+                    mode_str,
+                    "error",
+                    Some(&msg),
+                );
+                errors.push(json!({ "id": id, "path": ps, "error": msg }));
                 continue;
             }
-            if dry_run {
-                match self.policy.validate_target(&item.path) {
-                    Ok(_) => preview.push(json!({ "id": item.id, "path": ps, "sizeBytes": item.size_bytes, "mode": "permanent" })),
-                    Err(e) => errors.push(json!({ "id": id, "path": ps, "error": e.to_string() })),
-                }
-                continue;
-            }
-            match self.policy.safe_delete(
+            match self.policy.safe_delete_under(
                 &item.path,
-                Some(item.identity),
-                DeleteMode::Permanent,
+                &item.project_dir,
+                item.identity,
+                item.mode,
                 false,
+                None,
             ) {
                 Ok(outcome) => {
-                    freed_bytes += outcome.bytes_freed;
-                    cleaned_count += 1;
+                    freed_bytes = freed_bytes.saturating_add(outcome.bytes_freed);
+                    cleaned_count = cleaned_count.saturating_add(1);
                     self.db.log_deletion(
                         "graveyard.clean",
                         Some(id),
                         &outcome.path,
                         item.size_bytes,
                         outcome.bytes_freed,
-                        "permanent",
+                        mode_str,
                         "ok",
                         None,
                     );
@@ -799,7 +1241,7 @@ impl InnovationsService {
                         &ps,
                         item.size_bytes,
                         0,
-                        "permanent",
+                        mode_str,
                         "error",
                         Some(&msg),
                     );
@@ -808,9 +1250,7 @@ impl InnovationsService {
             }
         }
 
-        let updated = if dry_run {
-            self.last_graveyard()
-        } else if let Ok(mut g) = self.last_graveyard.lock() {
+        let updated = if let Ok(mut g) = self.last_graveyard.lock() {
             if let Some(last) = g.as_mut() {
                 let err_paths: HashSet<String> = errors
                     .iter()
@@ -857,8 +1297,8 @@ impl InnovationsService {
         };
 
         Ok(json!({
-            "dryRun": dry_run,
-            "preview": preview,
+            "dryRun": false,
+            "preview": [],
             "freedBytes": freed_bytes,
             "cleanedCount": cleaned_count,
             "errors": errors,
@@ -1237,4 +1677,370 @@ fn read_nvme_temp_c() -> Option<i64> {
         }
     }
     None
+}
+
+fn is_inside_global_or_editor_dir(home: &Path, dir: &Path) -> bool {
+    let Ok(rel) = dir.strip_prefix(home) else {
+        return false;
+    };
+    if let Some(std::path::Component::Normal(first)) = rel.components().next() {
+        let s = first.to_string_lossy();
+        return GLOBAL_OR_EDITOR_SKIP_DIRS.contains(&s.as_ref());
+    }
+    false
+}
+
+/// Returns `Ok(())` only if `artifact_name` inside `project_dir` contains zero git-tracked files.
+/// Fails closed if `project_dir` is inside a git repository and `git` fails or times out.
+fn check_git_tracked_files(project_dir: &Path, artifact_name: &str) -> AppResult<()> {
+    let in_git = project_dir.ancestors().any(|anc| anc.join(".git").exists());
+    if !in_git {
+        return Ok(());
+    }
+    let proj_str = project_dir.to_string_lossy();
+    let out = run_cmd_with_timeout(
+        "git",
+        &["-C", &proj_str, "ls-files", "--", artifact_name],
+        Duration::from_secs(5),
+    )
+    .map_err(|_| {
+        AppError::GitTrackedFiles(format!(
+            "{}/{} (could not verify git tracking status)",
+            project_dir.display(),
+            artifact_name
+        ))
+    })?;
+    if !out.success {
+        return Err(AppError::GitTrackedFiles(format!(
+            "{}/{} (git ls-files failed)",
+            project_dir.display(),
+            artifact_name
+        )));
+    }
+    if !out.stdout.trim().is_empty() {
+        return Err(AppError::GitTrackedFiles(format!(
+            "{}/{}",
+            project_dir.display(),
+            artifact_name
+        )));
+    }
+    Ok(())
+}
+
+/// Strict validation for Ollama model references passed as argv to `ollama rm`.
+fn is_valid_ollama_ref(model_ref: &str) -> bool {
+    if model_ref.is_empty() || model_ref.len() > 160 || model_ref.starts_with('-') {
+        return false;
+    }
+    let Ok(re) = Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9._/-]*(:[a-zA-Z0-9._-]+)?$") else {
+        return false;
+    };
+    re.is_match(model_ref) && !model_ref.contains("..")
+}
+
+/// Lists Ollama models by reading `~/.ollama/models/manifests` and summing unique referenced
+/// blob sizes from `~/.ollama/models/blobs` (never deletes raw blobs directly).
+fn list_ollama_models(ollama_models_root: &Path) -> Vec<(String, PathBuf, u64, i64)> {
+    let manifests_root = ollama_models_root.join("manifests");
+    let blobs_root = ollama_models_root.join("blobs");
+    if !manifests_root.is_dir() {
+        return Vec::new();
+    }
+    let mut results = Vec::new();
+    for ent in WalkDir::new(&manifests_root)
+        .max_depth(6)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        if ent.file_type.is_symlink() || !ent.file_type.is_file() {
+            continue;
+        }
+        let path = ent.path();
+        let Ok(rel) = path.strip_prefix(&manifests_root) else {
+            continue;
+        };
+        let parts: Vec<String> = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+                _ => None,
+            })
+            .collect();
+        // Typical layout: <registry>/<namespace>/<model>/<tag>
+        let model_ref = if parts.len() == 4 {
+            if parts[0] == "registry.ollama.ai" && parts[1] == "library" {
+                format!("{}:{}", parts[2], parts[3])
+            } else if parts[0] == "registry.ollama.ai" {
+                format!("{}/{}:{}", parts[1], parts[2], parts[3])
+            } else {
+                format!("{}/{}/{}:{}", parts[0], parts[1], parts[2], parts[3])
+            }
+        } else if parts.len() >= 2 {
+            let tag = &parts[parts.len() - 1];
+            let name = parts[..parts.len() - 1].join("/");
+            format!("{name}:{tag}")
+        } else {
+            continue;
+        };
+        if !is_valid_ollama_ref(&model_ref) {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let mut seen_digests = HashSet::new();
+        let mut total_bytes = 0u64;
+        let mut add_digest = |d: Option<&str>, fallback_size: u64| {
+            if let Some(dig) = d {
+                if !seen_digests.insert(dig.to_string()) {
+                    return;
+                }
+                let fname = dig.replace(':', "-");
+                let blob_path = blobs_root.join(&fname);
+                if let Ok(m) = fs::symlink_metadata(&blob_path) {
+                    if m.is_file() {
+                        total_bytes = total_bytes
+                            .saturating_add(allocated_bytes(m.blocks() as i64, m.size() as i64));
+                        return;
+                    }
+                }
+            }
+            total_bytes = total_bytes.saturating_add(fallback_size);
+        };
+        if let Some(cfg) = manifest.get("config") {
+            add_digest(
+                cfg.get("digest").and_then(Value::as_str),
+                cfg.get("size").and_then(Value::as_u64).unwrap_or(0),
+            );
+        }
+        if let Some(layers) = manifest.get("layers").and_then(Value::as_array) {
+            for layer in layers {
+                add_digest(
+                    layer.get("digest").and_then(Value::as_str),
+                    layer.get("size").and_then(Value::as_u64).unwrap_or(0),
+                );
+            }
+        }
+        let mtime_ms = fs::symlink_metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        results.push((model_ref, path, total_bytes, mtime_ms));
+    }
+    results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    fn make_service() -> (TempDir, TempDir, InnovationsService) {
+        let home = TempDir::new().unwrap();
+        let data = TempDir::new().unwrap();
+        let db = Database::open(&data.path().join("inno.db")).unwrap();
+        let policy = SafetyPolicy::new(home.path().to_path_buf(), data.path().to_path_buf());
+        let tel = TelemetryService::new(db.clone());
+        let scanner = SystemScanner::new(db.clone(), policy);
+        let cleaner = JunkCleaner::new(
+            home.path().to_path_buf(),
+            data.path().to_path_buf(),
+            db.clone(),
+        );
+        let svc = InnovationsService::new(
+            db,
+            scanner,
+            tel,
+            cleaner,
+            home.path().to_path_buf(),
+            data.path().to_path_buf(),
+        );
+        (home, data, svc)
+    }
+
+    #[test]
+    fn hf_groups_whole_models_dir_and_never_lists_tokens_or_individual_files() {
+        let (home, _data, svc) = make_service();
+        let hf_root = home.path().join(".cache/huggingface");
+        let hub = hf_root.join("hub");
+        let repo = hub.join("models--org--tiny-llm");
+        fs::create_dir_all(repo.join("blobs")).unwrap();
+        fs::write(hf_root.join("token"), b"hf_secret_token").unwrap();
+        fs::write(hf_root.join("stored_tokens"), b"hf_stored").unwrap();
+        fs::write(repo.join("blobs/weights.safetensors"), vec![1u8; 32 * 1024]).unwrap();
+
+        let report = svc.ai_models_report();
+        let models = report["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["source"], "huggingface");
+        assert_eq!(models[0]["deleteMode"], "trash");
+        assert_eq!(models[0]["name"], "org/tiny-llm");
+        assert!(models[0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("models--org--tiny-llm"));
+
+        let id = models[0]["id"].as_str().unwrap();
+        assert!(matches!(
+            svc.trash_model(id, false, None),
+            Err(AppError::PreviewRequired)
+        ));
+        let dry = svc.trash_model(id, true, None).unwrap();
+        assert_eq!(dry["mode"], "trash");
+        assert!(dry["previewId"].as_str().is_some());
+    }
+
+    #[test]
+    fn ollama_lists_from_manifests_and_warns_permanent_ollama_rm() {
+        let (home, _data, svc) = make_service();
+        let ollama = home.path().join(".ollama/models");
+        let manifest_dir = ollama.join("manifests/registry.ollama.ai/library/llama3");
+        let blobs_dir = ollama.join("blobs");
+        fs::create_dir_all(&manifest_dir).unwrap();
+        fs::create_dir_all(&blobs_dir).unwrap();
+        fs::write(blobs_dir.join("sha256-aaa"), vec![2u8; 16 * 1024]).unwrap();
+        fs::write(blobs_dir.join("sha256-bbb"), vec![3u8; 4096]).unwrap();
+        let manifest = json!({
+            "config": { "digest": "sha256:bbb", "size": 4096 },
+            "layers": [{ "digest": "sha256:aaa", "size": 16384 }]
+        });
+        fs::write(manifest_dir.join("latest"), manifest.to_string()).unwrap();
+
+        let report = svc.ai_models_report();
+        let models = report["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["source"], "ollama");
+        assert_eq!(models[0]["name"], "llama3:latest");
+        assert_eq!(models[0]["deleteMode"], "ollama_rm");
+        assert!(models[0]["warning"].as_str().unwrap().contains("ollama rm"));
+
+        let id = models[0]["id"].as_str().unwrap();
+        let dry = svc.trash_model(id, true, None).unwrap();
+        assert_eq!(dry["mode"], "ollama_rm");
+        assert!(dry["warning"].as_str().unwrap().contains("skips Trash"));
+
+        assert!(!is_valid_ollama_ref("--force"));
+        assert!(!is_valid_ollama_ref("bad;rm -rf /"));
+        assert!(!is_valid_ollama_ref("../escape:latest"));
+        assert!(is_valid_ollama_ref("llama3:latest"));
+        assert!(is_valid_ollama_ref("qwen/qwen2.5:7b-instruct"));
+    }
+
+    #[test]
+    fn graveyard_enforces_strict_markers_trash_modes_and_skips_globals() {
+        let (home, _data, svc) = make_service();
+        let big = vec![9u8; 600 * 1024];
+
+        // 1. `.git` alone MUST NOT qualify
+        let git_only = home.path().join("projects/git-only");
+        fs::create_dir_all(git_only.join(".git")).unwrap();
+        fs::create_dir_all(git_only.join("node_modules")).unwrap();
+        fs::write(git_only.join("node_modules/a.js"), &big).unwrap();
+
+        // 2. Python project with `node_modules` MUST NOT match `node_modules`
+        let py_proj = home.path().join("projects/py-app");
+        fs::create_dir_all(py_proj.join("node_modules")).unwrap();
+        fs::write(py_proj.join("pyproject.toml"), b"[project]\nname='x'\n").unwrap();
+        fs::write(py_proj.join("node_modules/a.js"), &big).unwrap();
+        fs::create_dir_all(py_proj.join(".venv")).unwrap();
+        fs::write(py_proj.join(".venv/lib.so"), &big).unwrap();
+
+        // 3. Node project with `package.json`: `node_modules` = permanent, `dist` = trash, `target` ignored
+        let js_proj = home.path().join("projects/js-app");
+        fs::create_dir_all(js_proj.join("node_modules")).unwrap();
+        fs::create_dir_all(js_proj.join("dist")).unwrap();
+        fs::create_dir_all(js_proj.join("target")).unwrap();
+        fs::write(js_proj.join("package.json"), b"{}").unwrap();
+        fs::write(js_proj.join("node_modules/bundle.js"), &big).unwrap();
+        fs::write(js_proj.join("dist/out.js"), &big).unwrap();
+        fs::write(js_proj.join("target/bin"), &big).unwrap();
+
+        // 4. Global install / editor extension MUST be skipped
+        let nvm_proj = home.path().join(".nvm/versions/node/v22/lib");
+        fs::create_dir_all(nvm_proj.join("node_modules")).unwrap();
+        fs::write(nvm_proj.join("package.json"), b"{}").unwrap();
+        fs::write(nvm_proj.join("node_modules/g.js"), &big).unwrap();
+
+        let scan = svc.scan_graveyard();
+        let projs = scan["projects"].as_array().unwrap();
+        assert!(projs.iter().all(|p| p["name"] != "git-only"));
+        assert!(projs
+            .iter()
+            .all(|p| !p["path"].as_str().unwrap().contains(".nvm")));
+
+        let js = projs.iter().find(|p| p["name"] == "js-app").unwrap();
+        let js_arts = js["artifacts"].as_array().unwrap();
+        assert!(js_arts.iter().all(|a| a["name"] != "target"));
+        let nm = js_arts
+            .iter()
+            .find(|a| a["name"] == "node_modules")
+            .unwrap();
+        assert_eq!(nm["deleteMode"], "permanent");
+        let dist = js_arts.iter().find(|a| a["name"] == "dist").unwrap();
+        assert_eq!(dist["deleteMode"], "trash");
+
+        let py = projs.iter().find(|p| p["name"] == "py-app").unwrap();
+        let py_arts = py["artifacts"].as_array().unwrap();
+        assert!(py_arts.iter().all(|a| a["name"] != "node_modules"));
+        let venv = py_arts.iter().find(|a| a["name"] == ".venv").unwrap();
+        assert_eq!(venv["deleteMode"], "trash");
+
+        // Preview-bound check on node_modules
+        let nm_id = nm["id"].as_str().unwrap().to_string();
+        assert!(matches!(
+            svc.clean_graveyard(std::slice::from_ref(&nm_id), false, None),
+            Err(AppError::PreviewRequired)
+        ));
+        let dry = svc
+            .clean_graveyard(std::slice::from_ref(&nm_id), true, None)
+            .unwrap();
+        let pid = dry["previewId"].as_str().unwrap().to_string();
+        let cleaned = svc
+            .clean_graveyard(std::slice::from_ref(&nm_id), false, Some(&pid))
+            .unwrap();
+        assert_eq!(cleaned["cleanedCount"], 1);
+        assert!(!js_proj.join("node_modules").exists());
+        assert!(js_proj.join("package.json").exists());
+    }
+
+    #[test]
+    fn graveyard_refuses_folder_with_git_tracked_files() {
+        let (home, _data, svc) = make_service();
+        let repo = home.path().join("projects/tracked");
+        let dist = repo.join("dist");
+        fs::create_dir_all(&dist).unwrap();
+        fs::write(repo.join("package.json"), b"{}").unwrap();
+        fs::write(dist.join("committed.js"), vec![5u8; 600 * 1024]).unwrap();
+
+        let init = Command::new("git")
+            .args(["init"])
+            .current_dir(&repo)
+            .output();
+        if let Ok(out) = init {
+            if out.status.success() {
+                let _ = Command::new("git")
+                    .args(["add", "dist/committed.js"])
+                    .current_dir(&repo)
+                    .output()
+                    .unwrap();
+                assert!(matches!(
+                    check_git_tracked_files(&repo, "dist"),
+                    Err(AppError::GitTrackedFiles(_))
+                ));
+                let scan = svc.scan_graveyard();
+                assert!(scan["projects"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|p| p["name"] != "tracked"));
+            }
+        }
+    }
 }

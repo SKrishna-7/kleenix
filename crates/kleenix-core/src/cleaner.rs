@@ -1,6 +1,8 @@
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
-use crate::safety::{allocated_bytes, DeleteMode, FileIdentity, SafetyPolicy};
+use crate::safety::{
+    allocated_bytes, DeleteMode, FileIdentity, SafetyPolicy, GLOBAL_OR_EDITOR_SKIP_DIRS,
+};
 use chrono::Utc;
 use jwalk::WalkDir;
 use serde::{Deserialize, Serialize};
@@ -12,6 +14,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
+use uuid::Uuid;
 
 #[derive(Clone, Debug)]
 struct CatDef {
@@ -22,17 +25,19 @@ struct CatDef {
     color: &'static str,
     keep_dir_root: bool,
     prefer_trash: bool,
+    allow_default_select: bool,
 }
 
 const CATEGORIES: &[CatDef] = &[
     CatDef {
         id: "trash",
         name: "Trash Bin",
-        description: "Files you already moved to ~/.local/share/Trash.",
-        safety: "safe",
+        description: "Files you already moved to ~/.local/share/Trash (never preselected).",
+        safety: "moderate",
         color: "#ef4444",
         keep_dir_root: true,
         prefer_trash: false,
+        allow_default_select: false,
     },
     CatDef {
         id: "thumbnails",
@@ -42,6 +47,7 @@ const CATEGORIES: &[CatDef] = &[
         color: "#10b981",
         keep_dir_root: true,
         prefer_trash: false,
+        allow_default_select: true,
     },
     CatDef {
         id: "browsers",
@@ -51,6 +57,7 @@ const CATEGORIES: &[CatDef] = &[
         color: "#0ea5e9",
         keep_dir_root: true,
         prefer_trash: false,
+        allow_default_select: true,
     },
     CatDef {
         id: "pkg_caches",
@@ -60,6 +67,7 @@ const CATEGORIES: &[CatDef] = &[
         color: "#4f46e5",
         keep_dir_root: true,
         prefer_trash: false,
+        allow_default_select: true,
     },
     CatDef {
         id: "temp_files",
@@ -69,33 +77,17 @@ const CATEGORIES: &[CatDef] = &[
         color: "#06b6d4",
         keep_dir_root: true,
         prefer_trash: false,
+        allow_default_select: true,
     },
     CatDef {
         id: "dev_caches",
         name: "Python & Test Caches",
-        description: "Safe-to-rebuild __pycache__, .pytest_cache, .mypy_cache, and .ruff_cache directories.",
+        description: "Safe-to-rebuild __pycache__, .pytest_cache, .mypy_cache, and .ruff_cache directories (excludes global installs & editor extensions).",
         safety: "safe",
         color: "#14b8a6",
         keep_dir_root: false,
         prefer_trash: false,
-    },
-    CatDef {
-        id: "logs_old",
-        name: "Old Log & Temp Files",
-        description: "Leftover .tmp, .bak, .swp, and .old files inside your home directory (moved to Trash).",
-        safety: "moderate",
-        color: "#f59e0b",
-        keep_dir_root: false,
-        prefer_trash: true,
-    },
-    CatDef {
-        id: "node_modules",
-        name: "Node Modules Folders",
-        description: "Project node_modules directories (rebuildable with npm install).",
-        safety: "moderate",
-        color: "#8b5cf6",
-        keep_dir_root: false,
-        prefer_trash: false,
+        allow_default_select: true,
     },
     CatDef {
         id: "installers",
@@ -105,15 +97,17 @@ const CATEGORIES: &[CatDef] = &[
         color: "#f97316",
         keep_dir_root: false,
         prefer_trash: true,
+        allow_default_select: false,
     },
     CatDef {
         id: "ai_caches",
-        name: "AI / ML Model Caches",
-        description: "Cached HuggingFace / PyTorch / Ollama weights (moved to Trash — review carefully!).",
+        name: "AI / ML Cache Directories",
+        description: "Cached Hugging Face hub (~/.cache/huggingface/hub) and PyTorch hub caches (moved to Trash; tokens are blocked, Ollama is managed in AI Model Hub).",
         safety: "caution",
         color: "#ec4899",
         keep_dir_root: true,
         prefer_trash: true,
+        allow_default_select: false,
     },
 ];
 
@@ -136,6 +130,8 @@ struct IndexedItem {
     id: String,
     category_id: String,
     path: PathBuf,
+    allowed_root: PathBuf,
+    require_uid: Option<u32>,
     label: String,
     size_bytes: u64,
     file_count: u64,
@@ -148,10 +144,12 @@ struct IndexedItem {
 
 impl IndexedItem {
     fn to_json(&self) -> Value {
-        let mode = cat_def(&self.category_id)
+        let def = cat_def(&self.category_id);
+        let mode = def
             .filter(|d| d.prefer_trash)
             .map(|_| "trash")
             .unwrap_or("permanent");
+        let default_selected = def.is_some_and(|d| d.allow_default_select) && self.id != "trash";
         json!({
             "id": self.id,
             "categoryId": self.category_id,
@@ -162,6 +160,7 @@ impl IndexedItem {
             "isDir": self.is_dir,
             "detail": self.detail,
             "deleteMode": mode,
+            "defaultSelected": default_selected,
             "warning": self.running_warning,
             "truncated": self.truncated,
         })
@@ -174,6 +173,7 @@ pub struct JunkCleaner {
     policy: SafetyPolicy,
     db: Database,
     item_index: Arc<Mutex<HashMap<String, IndexedItem>>>,
+    previews: Arc<Mutex<HashMap<String, HashMap<String, IndexedItem>>>>,
     last_scan: Arc<Mutex<Option<Value>>>,
 }
 
@@ -185,6 +185,7 @@ impl JunkCleaner {
             policy,
             db,
             item_index: Arc::new(Mutex::new(HashMap::new())),
+            previews: Arc::new(Mutex::new(HashMap::new())),
             last_scan: Arc::new(Mutex::new(None)),
         }
     }
@@ -212,11 +213,18 @@ impl JunkCleaner {
         items: &mut Vec<IndexedItem>,
         cat: &str,
         path: PathBuf,
+        allowed_root: PathBuf,
+        require_uid: Option<u32>,
+        allow_exact_root: bool,
         detail: &str,
         max_entries: usize,
         running_warning: Option<String>,
     ) {
-        if self.policy.validate_target(&path).is_err() {
+        if self
+            .policy
+            .validate_under_root(&path, &allowed_root, allow_exact_root)
+            .is_err()
+        {
             return;
         }
         let Ok(identity) = FileIdentity::from_path_nofollow(&path) else {
@@ -232,6 +240,8 @@ impl JunkCleaner {
                 category_id: cat.to_string(),
                 label: self.rel_label(&path),
                 path,
+                allowed_root,
+                require_uid,
                 size_bytes: bytes,
                 file_count: files,
                 is_dir: true,
@@ -255,21 +265,29 @@ impl JunkCleaner {
                 .any(|h| running_apps.iter().any(|p| p.contains(h)))
         };
 
-        // 1. Trash & Thumbnails
+        // 1. Trash (NEVER preselected) & Thumbnails
+        let trash_dir = self.home.join(".local/share/Trash/files");
         self.push_dir(
             &mut seen,
             &mut items,
             "trash",
-            self.home.join(".local/share/Trash/files"),
-            "Deleted files in Trash",
+            trash_dir.clone(),
+            trash_dir,
+            None,
+            true,
+            "Deleted files in Trash (never preselected)",
             50_000,
             None,
         );
+        let thumb_dir = self.home.join(".cache/thumbnails");
         self.push_dir(
             &mut seen,
             &mut items,
             "thumbnails",
-            self.home.join(".cache/thumbnails"),
+            thumb_dir.clone(),
+            thumb_dir,
+            None,
+            true,
             "Preview thumbnail cache",
             50_000,
             None,
@@ -295,11 +313,15 @@ impl JunkCleaner {
             } else {
                 None
             };
+            let dir = self.home.join(sub);
             self.push_dir(
                 &mut seen,
                 &mut items,
                 "browsers",
-                self.home.join(sub),
+                dir.clone(),
+                dir,
+                None,
+                true,
                 label,
                 50_000,
                 warn,
@@ -316,11 +338,15 @@ impl JunkCleaner {
             (".cargo/registry/cache", "Cargo crate cache"),
             (".cache/uv", "uv Python cache"),
         ] {
+            let dir = self.home.join(sub);
             self.push_dir(
                 &mut seen,
                 &mut items,
                 "pkg_caches",
-                self.home.join(sub),
+                dir.clone(),
+                dir,
+                None,
+                true,
                 label,
                 50_000,
                 None,
@@ -328,42 +354,50 @@ impl JunkCleaner {
         }
 
         // 4. Shader & old user-owned /tmp files (>24h)
-        self.push_dir(
-            &mut seen,
-            &mut items,
-            "temp_files",
-            self.home.join(".cache/mesa_shader_cache"),
-            "Mesa GPU shader cache",
-            20_000,
-            None,
-        );
-        self.push_dir(
-            &mut seen,
-            &mut items,
-            "temp_files",
-            self.home.join(".nv/ComputeCache"),
-            "NVIDIA compute cache",
-            20_000,
-            None,
-        );
+        for (sub, label) in [
+            (".cache/mesa_shader_cache", "Mesa GPU shader cache"),
+            (".nv/ComputeCache", "NVIDIA compute cache"),
+        ] {
+            let dir = self.home.join(sub);
+            self.push_dir(
+                &mut seen,
+                &mut items,
+                "temp_files",
+                dir.clone(),
+                dir,
+                None,
+                true,
+                label,
+                20_000,
+                None,
+            );
+        }
+
         let my_uid = nix::unistd::Uid::current().as_raw();
+        let tmp_root = self.policy.cleaner_tmp_root();
         let cutoff = SystemTime::now().checked_sub(Duration::from_secs(24 * 3600));
-        if let Ok(ents) = fs::read_dir("/tmp") {
+        if let Ok(ents) = fs::read_dir(&tmp_root) {
             for ent in ents.flatten() {
                 let p = ent.path();
                 let Ok(identity) = FileIdentity::from_path_nofollow(&p) else {
                     continue;
                 };
+                if identity.uid != Some(my_uid) {
+                    continue;
+                }
                 let Ok(meta) = fs::symlink_metadata(&p) else {
                     continue;
                 };
-                if meta.uid() != my_uid {
-                    continue;
-                }
                 let is_old = cutoff
                     .and_then(|c| meta.modified().ok().map(|m| m < c))
                     .unwrap_or(false);
-                if !is_old || self.policy.validate_target(&p).is_err() || !seen.insert(p.clone()) {
+                if !is_old
+                    || self
+                        .policy
+                        .validate_under_root(&p, &tmp_root, false)
+                        .is_err()
+                    || !seen.insert(p.clone())
+                {
                     continue;
                 }
                 if identity.is_dir {
@@ -374,6 +408,8 @@ impl JunkCleaner {
                             category_id: "temp_files".to_string(),
                             label: p.display().to_string(),
                             path: p,
+                            allowed_root: tmp_root.clone(),
+                            require_uid: Some(my_uid),
                             size_bytes: bytes,
                             file_count: files,
                             is_dir: true,
@@ -391,6 +427,8 @@ impl JunkCleaner {
                             category_id: "temp_files".to_string(),
                             label: p.display().to_string(),
                             path: p,
+                            allowed_root: tmp_root.clone(),
+                            require_uid: Some(my_uid),
                             size_bytes: bytes,
                             file_count: 1,
                             is_dir: false,
@@ -404,37 +442,41 @@ impl JunkCleaner {
             }
         }
 
-        // 5. AI caches (Trash mode)
+        // 5. AI caches (Trash mode, NEVER ~/.cache/huggingface root so tokens stay blocked,
+        //    and NEVER Ollama here — Ollama models are managed via `ollama rm` in AI Model Hub).
         for (sub, label) in [
-            (".cache/huggingface", "HuggingFace model cache"),
+            (".cache/huggingface/hub", "HuggingFace Hub cache"),
             (".cache/torch", "PyTorch hub cache"),
-            (".ollama/models", "Ollama model weights"),
         ] {
-            let warn = if sub.contains("ollama") && is_running(&["ollama"]) {
-                Some("Ollama appears to be running — stop it before clearing weights.".to_string())
-            } else {
-                None
-            };
+            let dir = self.home.join(sub);
             self.push_dir(
                 &mut seen,
                 &mut items,
                 "ai_caches",
-                self.home.join(sub),
+                dir.clone(),
+                dir,
+                None,
+                true,
                 label,
                 30_000,
-                warn,
+                None,
             );
         }
 
-        // 6. Downloaded installers in ~/Downloads (Trash mode)
-        let downloads = self.home.join("Downloads");
+        // 6. Downloaded installers in ~/Downloads (Trash mode, direct regular files only)
+        let downloads = self.policy.cleaner_downloads_root();
         if let Ok(ents) = fs::read_dir(&downloads) {
             for ent in ents.flatten() {
                 let p = ent.path();
                 let Ok(identity) = FileIdentity::from_path_nofollow(&p) else {
                     continue;
                 };
-                if identity.is_dir || self.policy.validate_target(&p).is_err() {
+                if identity.is_dir
+                    || self
+                        .policy
+                        .validate_under_root(&p, &downloads, false)
+                        .is_err()
+                {
                     continue;
                 }
                 let lower = ent.file_name().to_string_lossy().to_lowercase();
@@ -456,6 +498,8 @@ impl JunkCleaner {
                             category_id: "installers".to_string(),
                             label: self.rel_label(&p),
                             path: p,
+                            allowed_root: downloads.clone(),
+                            require_uid: None,
                             size_bytes: bytes,
                             file_count: 1,
                             is_dir: false,
@@ -469,15 +513,24 @@ impl JunkCleaner {
             }
         }
 
-        // 7. Shallow walk of home dir for dev caches, node_modules, and old temp files
+        // 7. Python & test caches ONLY (`node_modules` is handled exclusively by Project Graveyard;
+        //    `logs_old` was removed so `.bak`/`.old` backups are never touched).
         let dev_cache_names: HashSet<&str> =
             ["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"]
                 .into_iter()
                 .collect();
-        let skip_subtrees: HashSet<&str> =
-            [".git", ".venv", "venv", "dist", "build", "target", "snap"]
-                .into_iter()
-                .collect();
+        let skip_subtrees: HashSet<&str> = [
+            ".git",
+            ".venv",
+            "venv",
+            "dist",
+            "build",
+            "target",
+            "node_modules",
+        ]
+        .into_iter()
+        .chain(GLOBAL_OR_EDITOR_SKIP_DIRS.iter().copied())
+        .collect();
         let home_clone = self.home.clone();
         let data_clone = self.policy.kleenix_data_dir.clone();
 
@@ -509,64 +562,41 @@ impl JunkCleaner {
             .into_iter()
             .flatten()
         {
-            if ent.file_type.is_symlink() {
+            if ent.file_type.is_symlink() || !ent.file_type.is_dir() {
                 continue;
             }
             let p = ent.path();
             let name = ent.file_name.to_string_lossy().to_string();
-            if ent.file_type.is_dir() && name == "node_modules" {
-                self.push_dir(
-                    &mut seen,
-                    &mut items,
-                    "node_modules",
-                    p,
-                    "Rebuildable with npm install",
-                    30_000,
-                    None,
-                );
-            } else if ent.file_type.is_dir() && dev_cache_names.contains(name.as_str()) {
-                self.push_dir(
-                    &mut seen,
-                    &mut items,
-                    "dev_caches",
-                    p,
-                    "Auto-recreated Python/tool cache",
-                    10_000,
-                    None,
-                );
-            } else if ent.file_type.is_file()
-                && ent.depth >= 1
-                && ent.depth <= 3
-                && (name.ends_with(".tmp")
-                    || name.ends_with(".bak")
-                    || name.ends_with(".swp")
-                    || name.ends_with(".swo")
-                    || name.ends_with(".old")
-                    || name.ends_with('~'))
-            {
-                if self.policy.validate_target(&p).is_err() {
+            if dev_cache_names.contains(name.as_str()) {
+                let Some(parent) = p.parent().map(Path::to_path_buf) else {
+                    continue;
+                };
+                if self.policy.validate_scoped_artifact(&p, &parent).is_err() {
                     continue;
                 }
                 let Ok(identity) = FileIdentity::from_path_nofollow(&p) else {
                     continue;
                 };
-                if let Ok(meta) = fs::symlink_metadata(&p) {
-                    let bytes = allocated_bytes(meta.blocks() as i64, meta.size() as i64);
-                    if bytes > 0 && seen.insert(p.clone()) {
-                        items.push(IndexedItem {
-                            id: Self::make_id(&p),
-                            category_id: "logs_old".to_string(),
-                            label: self.rel_label(&p),
-                            path: p,
-                            size_bytes: bytes,
-                            file_count: 1,
-                            is_dir: false,
-                            detail: "Leftover temp/backup file (moves to Trash)".to_string(),
-                            identity,
-                            running_warning: None,
-                            truncated: false,
-                        });
-                    }
+                if !identity.is_dir || !seen.insert(p.clone()) {
+                    continue;
+                }
+                let (bytes, files, truncated) = dir_size_allocated(&p, identity.dev, 10_000);
+                if bytes > 0 {
+                    items.push(IndexedItem {
+                        id: Self::make_id(&p),
+                        category_id: "dev_caches".to_string(),
+                        label: self.rel_label(&p),
+                        path: p,
+                        allowed_root: parent,
+                        require_uid: None,
+                        size_bytes: bytes,
+                        file_count: files,
+                        is_dir: true,
+                        detail: "Auto-recreated Python/tool cache".to_string(),
+                        identity,
+                        running_warning: None,
+                        truncated,
+                    });
                 }
             }
         }
@@ -583,6 +613,9 @@ impl JunkCleaner {
                 idx.insert(it.id.clone(), it.clone());
             }
         }
+        if let Ok(mut pv) = self.previews.lock() {
+            pv.clear();
+        }
 
         let result =
             build_scan_summary(&items, started.elapsed().as_millis() as u64, any_truncated);
@@ -592,9 +625,15 @@ impl JunkCleaner {
         result
     }
 
-    /// Cleans or dry-runs the specified scan item IDs.
-    /// Never accepts raw filesystem paths from callers.
-    pub fn clean(&self, item_ids: &[String], dry_run: bool) -> AppResult<Value> {
+    /// Previews or executes cleanup using scan item IDs.
+    /// When `dry_run == false`, `preview_id` is **mandatory** and only items captured in that
+    /// preview (unchanged on disk since preview) may be deleted.
+    pub fn clean(
+        &self,
+        item_ids: &[String],
+        dry_run: bool,
+        preview_id: Option<&str>,
+    ) -> AppResult<Value> {
         if item_ids.is_empty() {
             return Err(AppError::InvalidInput(
                 "Select at least one junk item to clean.".to_string(),
@@ -607,37 +646,64 @@ impl JunkCleaner {
         let mut cleaned_paths = Vec::new();
         let mut preview = Vec::new();
 
-        for id in item_ids {
-            let item = self
-                .item_index
-                .lock()
-                .map_err(AppError::from_lock)?
-                .get(id)
-                .cloned();
-            let Some(item) = item else {
-                errors.push(
-                    json!({ "id": id, "path": "", "error": AppError::UnknownItemId.to_string() }),
-                );
-                continue;
-            };
-            let def = cat_def(&item.category_id);
-            let keep_root = def.is_some_and(|d| d.keep_dir_root);
-            let mode = if def.is_some_and(|d| d.prefer_trash) {
-                DeleteMode::Trash
-            } else {
-                DeleteMode::Permanent
-            };
-            let mode_str = if mode == DeleteMode::Trash {
-                "trash"
-            } else {
-                "permanent"
-            };
-
-            if dry_run {
-                let valid = self.policy.validate_target(&item.path);
+        if dry_run {
+            let mut snap: HashMap<String, IndexedItem> = HashMap::new();
+            for id in item_ids {
+                let item = self
+                    .item_index
+                    .lock()
+                    .map_err(AppError::from_lock)?
+                    .get(id)
+                    .cloned();
+                let Some(mut item) = item else {
+                    errors.push(
+                        json!({ "id": id, "path": "", "error": AppError::UnknownItemId.to_string() }),
+                    );
+                    continue;
+                };
+                let def = cat_def(&item.category_id);
+                let keep_root = def.is_some_and(|d| d.keep_dir_root);
+                let mode = if def.is_some_and(|d| d.prefer_trash) {
+                    DeleteMode::Trash
+                } else {
+                    DeleteMode::Permanent
+                };
+                let mode_str = if mode == DeleteMode::Trash {
+                    "trash"
+                } else {
+                    "permanent"
+                };
                 let path_str = item.path.display().to_string();
+
+                let valid = self
+                    .policy
+                    .validate_under_root(&item.path, &item.allowed_root, keep_root)
+                    .and_then(|_| FileIdentity::from_path_nofollow(&item.path));
                 match valid {
-                    Ok(_) => {
+                    Ok(fresh_id) => {
+                        if fresh_id.dev != item.identity.dev
+                            || fresh_id.ino != item.identity.ino
+                            || fresh_id.is_dir != item.identity.is_dir
+                        {
+                            errors.push(json!({
+                                "id": item.id,
+                                "path": path_str,
+                                "error": AppError::ItemChanged(path_str).to_string()
+                            }));
+                            continue;
+                        }
+                        if let Some(uid) = item.require_uid {
+                            if fresh_id.uid != Some(uid) {
+                                errors.push(json!({
+                                    "id": item.id,
+                                    "path": path_str,
+                                    "error": AppError::PermissionDenied(path_str).to_string()
+                                }));
+                                continue;
+                            }
+                        }
+                        item.identity = fresh_id;
+                        snap.insert(item.id.clone(), item.clone());
                         preview.push(json!({
                             "id": item.id,
                             "path": path_str,
@@ -662,17 +728,68 @@ impl JunkCleaner {
                         );
                     }
                 }
-                continue;
             }
+            let pid = Uuid::new_v4().to_string();
+            if let Ok(mut pv) = self.previews.lock() {
+                pv.insert(pid.clone(), snap);
+            }
+            return Ok(json!({
+                "dryRun": true,
+                "previewId": pid,
+                "preview": preview,
+                "freedBytes": 0,
+                "itemsCleaned": 0,
+                "errors": errors,
+                "cleanedPaths": [],
+                "durationMs": started.elapsed().as_millis() as u64,
+                "updatedScan": self.last_scan(),
+            }));
+        }
 
+        let Some(pid) = preview_id.filter(|s| !s.trim().is_empty()) else {
+            return Err(AppError::PreviewRequired);
+        };
+        let approved = self
+            .previews
+            .lock()
+            .map_err(AppError::from_lock)?
+            .remove(pid)
+            .ok_or(AppError::PreviewRequired)?;
+
+        for id in item_ids {
+            let Some(item) = approved.get(id) else {
+                errors.push(json!({
+                    "id": id,
+                    "path": "",
+                    "error": AppError::PreviewMismatch.to_string()
+                }));
+                continue;
+            };
+            let def = cat_def(&item.category_id);
+            let keep_root = def.is_some_and(|d| d.keep_dir_root);
+            let mode = if def.is_some_and(|d| d.prefer_trash) {
+                DeleteMode::Trash
+            } else {
+                DeleteMode::Permanent
+            };
+            let mode_str = if mode == DeleteMode::Trash {
+                "trash"
+            } else {
+                "permanent"
+            };
             let path_str = item.path.display().to_string();
-            match self
-                .policy
-                .safe_delete(&item.path, Some(item.identity), mode, keep_root)
-            {
+
+            match self.policy.safe_delete_under(
+                &item.path,
+                &item.allowed_root,
+                item.identity,
+                mode,
+                keep_root,
+                item.require_uid,
+            ) {
                 Ok(outcome) => {
-                    freed_bytes += outcome.bytes_freed;
-                    items_cleaned += 1;
+                    freed_bytes = freed_bytes.saturating_add(outcome.bytes_freed);
+                    items_cleaned = items_cleaned.saturating_add(1);
                     cleaned_paths.push(outcome.path.clone());
                     self.db.log_deletion(
                         "cleaner.clean",
@@ -705,31 +822,26 @@ impl JunkCleaner {
             }
         }
 
-        let updated = if dry_run {
-            self.last_scan()
-        } else {
-            let remaining: Vec<IndexedItem> = self
-                .item_index
-                .lock()
-                .map(|g| g.values().cloned().collect())
-                .unwrap_or_default();
-            let any_trunc = remaining.iter().any(|i| i.truncated);
-            let upd = build_scan_summary(&remaining, 0, any_trunc);
-            if let Ok(mut g) = self.last_scan.lock() {
-                *g = Some(upd.clone());
-            }
-            Some(upd)
-        };
+        let remaining: Vec<IndexedItem> = self
+            .item_index
+            .lock()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+        let any_trunc = remaining.iter().any(|i| i.truncated);
+        let upd = build_scan_summary(&remaining, 0, any_trunc);
+        if let Ok(mut g) = self.last_scan.lock() {
+            *g = Some(upd.clone());
+        }
 
         Ok(json!({
-            "dryRun": dry_run,
-            "preview": preview,
+            "dryRun": false,
+            "preview": [],
             "freedBytes": freed_bytes,
             "itemsCleaned": items_cleaned,
             "errors": errors,
             "cleanedPaths": cleaned_paths,
             "durationMs": started.elapsed().as_millis() as u64,
-            "updatedScan": updated,
+            "updatedScan": upd,
         }))
     }
 }
@@ -752,6 +864,7 @@ fn build_scan_summary(items: &[IndexedItem], duration_ms: u64, truncated: bool) 
             "safety": def.safety,
             "color": def.color,
             "deleteMode": if def.prefer_trash { "trash" } else { "permanent" },
+            "allowDefaultSelect": def.allow_default_select,
             "items": cat_items.iter().map(|i| i.to_json()).collect::<Vec<_>>(),
             "totalBytes": total_bytes,
             "fileCount": file_count,
@@ -802,6 +915,7 @@ fn dir_size_allocated(dir: &Path, root_dev: u64, max_entries: usize) -> (u64, u6
 
     for (i, ent) in WalkDir::new(dir)
         .follow_links(false)
+        .skip_hidden(false)
         .into_iter()
         .enumerate()
     {
@@ -818,8 +932,8 @@ fn dir_size_allocated(dir: &Path, root_dev: u64, max_entries: usize) -> (u64, u6
             continue;
         }
         if seen_inodes.insert((m.dev(), m.ino())) {
-            bytes += allocated_bytes(m.blocks() as i64, m.size() as i64);
-            files += 1;
+            bytes = bytes.saturating_add(allocated_bytes(m.blocks() as i64, m.size() as i64));
+            files = files.saturating_add(1);
         }
     }
     (bytes, files, truncated)
@@ -831,17 +945,17 @@ mod tests {
     use std::os::unix::fs::symlink;
     use tempfile::TempDir;
 
-    #[test]
-    fn dry_run_leaves_files_untouched_and_logs() {
+    fn make_cleaner() -> (TempDir, TempDir, JunkCleaner) {
         let home = TempDir::new().unwrap();
         let data = TempDir::new().unwrap();
         let db = Database::open(&data.path().join("test.db")).unwrap();
-        let cleaner = JunkCleaner::new(
-            home.path().to_path_buf(),
-            data.path().to_path_buf(),
-            db.clone(),
-        );
+        let cleaner = JunkCleaner::new(home.path().to_path_buf(), data.path().to_path_buf(), db);
+        (home, data, cleaner)
+    }
 
+    #[test]
+    fn preview_bound_clean_requires_preview_and_refuses_changes() {
+        let (home, _data, cleaner) = make_cleaner();
         let thumb_dir = home.path().join(".cache/thumbnails");
         fs::create_dir_all(&thumb_dir).unwrap();
         fs::write(thumb_dir.join("img.png"), vec![7u8; 8192]).unwrap();
@@ -849,32 +963,111 @@ mod tests {
         let scan = cleaner.scan(&HashSet::new());
         let thumb_cat = scan["categories"]
             .as_array()
-            .and_then(|arr| arr.iter().find(|c| c["id"] == "thumbnails"))
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "thumbnails")
             .expect("thumbnails category found");
         let first_id = thumb_cat["items"][0]["id"].as_str().unwrap().to_string();
 
+        // Deleting without preview_id must be refused
+        let no_preview = cleaner.clean(std::slice::from_ref(&first_id), false, None);
+        assert!(matches!(no_preview, Err(AppError::PreviewRequired)));
+
+        // Dry run issues previewId and leaves file untouched
         let dry = cleaner
-            .clean(std::slice::from_ref(&first_id), true)
+            .clean(std::slice::from_ref(&first_id), true, None)
             .unwrap();
         assert_eq!(dry["dryRun"], true);
-        assert_eq!(dry["freedBytes"], 0);
-        assert!(
-            thumb_dir.join("img.png").exists(),
-            "dry run must never delete"
-        );
+        let pid = dry["previewId"].as_str().unwrap().to_string();
+        assert!(thumb_dir.join("img.png").exists());
 
-        let real = cleaner.clean(&[first_id], false).unwrap();
-        assert_eq!(real["itemsCleaned"], 1);
-        assert!(thumb_dir.exists(), "cache root dir stays intact");
-        assert!(
-            !thumb_dir.join("img.png").exists(),
-            "cache contents removed"
-        );
-
-        let log_count: i64 = db
-            .with_conn(|c| c.query_row("SELECT COUNT(*) FROM deletion_logs", [], |r| r.get(0)))
+        // Unpreviewed ID must be refused even with a valid previewId
+        let extra = cleaner
+            .clean(&["not-previewed-id".to_string()], false, Some(&pid))
             .unwrap();
-        assert_eq!(log_count, 2);
+        assert_eq!(extra["itemsCleaned"], 0);
+        assert!(!extra["errors"].as_array().unwrap().is_empty());
+
+        // Re-preview and execute real clean
+        let dry2 = cleaner
+            .clean(std::slice::from_ref(&first_id), true, None)
+            .unwrap();
+        let pid2 = dry2["previewId"].as_str().unwrap().to_string();
+        let real = cleaner
+            .clean(std::slice::from_ref(&first_id), false, Some(&pid2))
+            .unwrap();
+        assert_eq!(real["itemsCleaned"], 1);
+        assert!(thumb_dir.exists(), "keep_dir_root preserves cache root");
+        assert!(!thumb_dir.join("img.png").exists());
+
+        // Reusing a consumed previewId must fail
+        let replay = cleaner.clean(&[first_id], false, Some(&pid2));
+        assert!(matches!(replay, Err(AppError::PreviewRequired)));
+    }
+
+    #[test]
+    fn excludes_logs_old_node_modules_and_never_preselects_trash() {
+        let (home, _data, cleaner) = make_cleaner();
+        fs::create_dir_all(home.path().join("Documents")).unwrap();
+        fs::write(home.path().join("Documents/important.bak"), vec![1u8; 4096]).unwrap();
+        fs::write(home.path().join("Documents/keep.old"), vec![1u8; 4096]).unwrap();
+
+        let proj = home.path().join("projects/app");
+        fs::create_dir_all(proj.join("node_modules/pkg")).unwrap();
+        fs::write(proj.join("node_modules/pkg/index.js"), vec![1u8; 4096]).unwrap();
+        fs::create_dir_all(proj.join("__pycache__")).unwrap();
+        fs::write(proj.join("__pycache__/a.pyc"), vec![1u8; 4096]).unwrap();
+
+        // Global / editor extension __pycache__ must also be skipped
+        fs::create_dir_all(home.path().join(".vscode/extensions/ext/__pycache__")).unwrap();
+        fs::write(
+            home.path().join(".vscode/extensions/ext/__pycache__/b.pyc"),
+            vec![1u8; 4096],
+        )
+        .unwrap();
+
+        // Trash must never be preselected
+        let trash_dir = home.path().join(".local/share/Trash/files");
+        fs::create_dir_all(&trash_dir).unwrap();
+        fs::write(trash_dir.join("deleted.bin"), vec![1u8; 4096]).unwrap();
+
+        // HuggingFace token must never be inside ai_caches root (only hub/)
+        let hf_root = home.path().join(".cache/huggingface");
+        fs::create_dir_all(hf_root.join("hub")).unwrap();
+        fs::write(hf_root.join("token"), b"hf_secret").unwrap();
+        fs::write(hf_root.join("stored_tokens"), b"hf_stored").unwrap();
+        fs::write(hf_root.join("hub/cache.bin"), vec![2u8; 4096]).unwrap();
+
+        let scan = cleaner.scan(&HashSet::new());
+        let cats = scan["categories"].as_array().unwrap();
+        assert!(cats.iter().all(|c| c["id"] != "logs_old"));
+        assert!(cats.iter().all(|c| c["id"] != "node_modules"));
+
+        let trash_cat = cats.iter().find(|c| c["id"] == "trash").unwrap();
+        assert_eq!(trash_cat["allowDefaultSelect"], false);
+        assert_eq!(trash_cat["items"][0]["defaultSelected"], false);
+
+        let dev_cat = cats.iter().find(|c| c["id"] == "dev_caches").unwrap();
+        let dev_paths: Vec<&str> = dev_cat["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["path"].as_str())
+            .collect();
+        assert!(dev_paths
+            .iter()
+            .any(|p| p.contains("projects/app/__pycache__")));
+        assert!(dev_paths.iter().all(|p| !p.contains(".vscode")));
+
+        let ai_cat = cats.iter().find(|c| c["id"] == "ai_caches").unwrap();
+        let ai_paths: Vec<&str> = ai_cat["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["path"].as_str())
+            .collect();
+        assert_eq!(ai_paths.len(), 1);
+        assert!(ai_paths[0].ends_with(".cache/huggingface/hub"));
     }
 
     #[test]
@@ -886,28 +1079,26 @@ mod tests {
         fs::hard_link(&orig, &link).unwrap();
         let dev = fs::symlink_metadata(&orig).unwrap().dev();
         let (bytes, files, trunc) = dir_size_allocated(home.path(), dev, 100);
+        assert_eq!(files, 1);
         assert!(!trunc);
-        assert_eq!(files, 1, "hard link pair must count as 1 inode");
-        assert!(bytes >= 64 * 1024);
+        assert!((64 * 1024..120 * 1024).contains(&bytes));
     }
 
     #[test]
     fn cleaner_never_indexes_symlinked_cache_target() {
-        let home = TempDir::new().unwrap();
+        let (home, _data, cleaner) = make_cleaner();
         let outside = TempDir::new().unwrap();
-        let data = TempDir::new().unwrap();
-        let secret = outside.path().join("keep.txt");
+        let secret = outside.path().join("important.bin");
         fs::write(&secret, vec![1u8; 8192]).unwrap();
         fs::create_dir_all(home.path().join(".cache")).unwrap();
         symlink(outside.path(), home.path().join(".cache/thumbnails")).unwrap();
 
-        let db = Database::open(&data.path().join("test.db")).unwrap();
-        let cleaner = JunkCleaner::new(home.path().to_path_buf(), data.path().to_path_buf(), db);
         let scan = cleaner.scan(&HashSet::new());
         let has_thumb = scan["categories"]
             .as_array()
-            .is_some_and(|arr| arr.iter().any(|c| c["id"] == "thumbnails"));
-        assert!(!has_thumb, "symlinked thumbnails dir must never be indexed");
-        assert!(secret.exists());
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "thumbnails");
+        assert!(!has_thumb, "symlinked cache root must be ignored");
     }
 }
