@@ -12,6 +12,8 @@ export default function GraveyardPage({ user, toast }) {
   const [minIdleDays, setMinIdleDays] = useState(0);
   const [selected, setSelected] = useState(new Set());
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [previewData, setPreviewData] = useState(null);
+  const [previewing, setPreviewing] = useState(false);
   const [lastResult, setLastResult] = useState(null);
 
   const isAdmin = user?.role === 'admin';
@@ -19,7 +21,8 @@ export default function GraveyardPage({ user, toast }) {
   useEffect(() => {
     apiFetch('/api/innovations/graveyard/last')
       .then((d) => {
-        if (d.scan) setScan(d.scan);
+        if (d?.projects) setScan(d);
+        else if (d?.scan) setScan(d.scan);
       })
       .catch(() => {});
   }, []);
@@ -27,6 +30,7 @@ export default function GraveyardPage({ user, toast }) {
   async function runScan() {
     setScanning(true);
     setLastResult(null);
+    setPreviewData(null);
     try {
       const res = await apiFetch('/api/innovations/graveyard/scan', { method: 'POST' });
       setScan(res);
@@ -73,27 +77,49 @@ export default function GraveyardPage({ user, toast }) {
   const selectedArtifacts = allArtifacts.filter((a) => selected.has(a.id));
   const selectedBytes = selectedArtifacts.reduce((acc, a) => acc + a.sizeBytes, 0);
 
-  async function executeClean() {
-    setConfirmOpen(false);
-    setCleaning(true);
+  async function openPreview() {
+    if (selected.size === 0) return;
+    setPreviewing(true);
     try {
-      const ids = Array.from(selected);
       const dry = await apiFetch('/api/innovations/graveyard/clean', {
         method: 'POST',
-        body: { artifactIds: ids, dryRun: true },
+        body: { artifactIds: Array.from(selected), dryRun: true },
       });
       if ((dry.preview || []).length === 0) {
         toast('No eligible build folders passed safety checks.', 'warning');
         return;
       }
+      setPreviewData(dry);
+      setConfirmOpen(true);
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      setPreviewing(false);
+    }
+  }
+
+  async function executeClean() {
+    if (!previewData?.previewId) return;
+    setConfirmOpen(false);
+    setCleaning(true);
+    try {
       const res = await apiFetch('/api/innovations/graveyard/clean', {
         method: 'POST',
-        body: { artifactIds: dry.preview.map((p) => p.id), dryRun: false },
+        body: {
+          artifactIds: previewData.preview.map((p) => p.id),
+          dryRun: false,
+          previewId: previewData.previewId,
+        },
       });
       setLastResult(res);
+      setPreviewData(null);
       if (res.updatedScan) setScan(res.updatedScan);
       setSelected(new Set());
-      toast(`Reclaimed ${formatBytes(res.freedBytes)} from ${res.cleanedCount} build folder(s)!`);
+      if ((res.errors || []).length > 0) {
+        toast(`Reclaimed ${formatBytes(res.freedBytes)} (${res.errors.length} skipped/changed)`, 'warning');
+      } else {
+        toast(`Reclaimed ${formatBytes(res.freedBytes)} from ${res.cleanedCount} build folder(s)!`);
+      }
     } catch (err) {
       toast(err.message, 'error');
     } finally {
@@ -172,11 +198,11 @@ export default function GraveyardPage({ user, toast }) {
                 <Button
                   variant="danger"
                   icon={Trash2}
-                  disabled={selectedArtifacts.length === 0 || cleaning}
-                  onClick={() => setConfirmOpen(true)}
+                  disabled={selectedArtifacts.length === 0 || cleaning || previewing}
+                  onClick={openPreview}
                   className="bg-red-600 hover:bg-red-700 text-white border-transparent"
                 >
-                  Clean Selected ({formatBytes(selectedBytes)})
+                  {previewing ? 'Previewing...' : `Preview & Clean (${formatBytes(selectedBytes)})`}
                 </Button>
               </div>
             )}
@@ -261,23 +287,42 @@ export default function GraveyardPage({ user, toast }) {
 
       <Modal
         open={confirmOpen}
-        onClose={() => setConfirmOpen(false)}
-        title="Clean Rebuildable Project Folders"
-        subtitle={`Removes ${selectedArtifacts.length} dependency/build folder(s) to free ${formatBytes(selectedBytes)}. All source code and .git history remain untouched.`}
+        onClose={() => {
+          setConfirmOpen(false);
+          setPreviewData(null);
+        }}
+        title="Confirm Rebuildable Project Cleanup"
+        subtitle={`Review exact paths below: ${(previewData?.preview || []).length} eligible folder(s), ${formatBytes((previewData?.preview || []).reduce((a, p) => a + (p.sizeBytes || 0), 0))}. Folders with git-tracked files or missing project markers are refused.`}
       >
         <div className="space-y-4">
-          <div className="max-h-56 overflow-y-auto rounded-xl border border-[var(--border)] divide-y divide-[var(--border)] text-xs">
-            {selectedArtifacts.map((a) => (
-              <div key={a.id} className="px-3 py-2 flex items-center justify-between gap-2">
-                <span className="font-mono-num truncate text-[var(--text)]">{a.path}</span>
-                <span className="font-mono-num font-semibold shrink-0">{formatBytes(a.sizeBytes)}</span>
+          <div className="max-h-60 overflow-y-auto rounded-xl border border-[var(--border)] divide-y divide-[var(--border)] text-xs">
+            {(previewData?.preview || []).map((p) => (
+              <div key={p.id} className="px-3 py-2 flex items-center justify-between gap-2">
+                <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
+                  <span className="font-mono-num break-all text-[var(--text)]">{p.path}</span>
+                  <Badge tone={p.mode === 'trash' ? 'primary' : 'danger'}>
+                    {p.mode === 'trash' ? 'Trash' : 'Permanent'}
+                  </Badge>
+                </div>
+                <span className="font-mono-num font-semibold shrink-0">{formatBytes(p.sizeBytes)}</span>
               </div>
             ))}
           </div>
+          {(previewData?.errors || []).length > 0 && (
+            <div className="p-3 rounded-lg bg-[var(--danger-soft)] text-xs text-red-700 dark:text-red-300 space-y-1">
+              <div className="font-semibold">{previewData.errors.length} folder(s) refused by safety checks:</div>
+              {previewData.errors.slice(0, 5).map((e, i) => (
+                <div key={i} className="font-mono-num truncate">{e.path || e.id}: {e.error}</div>
+              ))}
+            </div>
+          )}
+          <div className="p-3 rounded-lg bg-[var(--warning-soft)] text-xs text-amber-800 dark:text-amber-200">
+            <code>dist</code>, <code>build</code>, and <code>venv</code>/<code>.venv</code> move to Trash. Other rebuildable folders are removed permanently. Any item changed since preview will be refused.
+          </div>
           <div className="flex justify-end gap-2">
-            <Button variant="secondary" onClick={() => setConfirmOpen(false)}>Cancel</Button>
+            <Button variant="secondary" onClick={() => { setConfirmOpen(false); setPreviewData(null); }}>Cancel</Button>
             <Button variant="danger" icon={Trash2} onClick={executeClean} className="bg-red-600 hover:bg-red-700 text-white border-transparent">
-              Clean ({formatBytes(selectedBytes)})
+              Confirm Clean ({formatBytes((previewData?.preview || []).reduce((a, p) => a + (p.sizeBytes || 0), 0))})
             </Button>
           </div>
         </div>

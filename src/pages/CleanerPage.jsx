@@ -19,6 +19,8 @@ export default function CleanerPage({ user, telemetry, toast }) {
   const [selected, setSelected] = useState(new Set());
   const [expanded, setExpanded] = useState(new Set());
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [previewData, setPreviewData] = useState(null);
+  const [previewing, setPreviewing] = useState(false);
   const [lastResult, setLastResult] = useState(null);
 
   const isAdmin = user?.role === 'admin';
@@ -26,7 +28,9 @@ export default function CleanerPage({ user, telemetry, toast }) {
   useEffect(() => {
     apiFetch('/api/cleaner/last')
       .then((d) => {
-        if (d.scan) {
+        if (d?.categories) {
+          applyScan(d);
+        } else if (d?.scan) {
           applyScan(d.scan);
         }
       })
@@ -35,13 +39,14 @@ export default function CleanerPage({ user, telemetry, toast }) {
 
   function applyScan(data) {
     setScan(data);
-    // Pre-select ONLY safe items by default for effortless 1-click safe cleanup
+    // Pre-select ONLY safe non-Trash items by default (never preselect empty Trash!)
     const safeIds = new Set();
     const openCats = new Set();
     for (const c of data.categories || []) {
-      if (c.safety === 'safe') openCats.add(c.id);
+      if (c.safety === 'safe' && c.id !== 'trash') openCats.add(c.id);
+      if (c.id === 'trash' || c.allowDefaultSelect === false) continue;
       for (const it of c.items) {
-        if (it.defaultSelected) safeIds.add(it.id);
+        if (it.defaultSelected && c.id !== 'trash') safeIds.add(it.id);
       }
     }
     setSelected(safeIds);
@@ -51,6 +56,7 @@ export default function CleanerPage({ user, telemetry, toast }) {
   async function runScan() {
     setScanning(true);
     setLastResult(null);
+    setPreviewData(null);
     try {
       const data = await apiFetch('/api/cleaner/scan', { method: 'POST' });
       applyScan(data);
@@ -88,7 +94,7 @@ export default function CleanerPage({ user, telemetry, toast }) {
     if (!scan) return;
     const next = new Set();
     for (const c of scan.categories) {
-      if (c.safety === 'safe') {
+      if (c.safety === 'safe' && c.id !== 'trash' && c.allowDefaultSelect !== false) {
         for (const it of c.items) next.add(it.id);
       }
     }
@@ -108,29 +114,51 @@ export default function CleanerPage({ user, telemetry, toast }) {
   const selectedItems = allItems.filter((it) => selected.has(it.id));
   const selectedBytes = selectedItems.reduce((a, b) => a + b.sizeBytes, 0);
 
-  async function executeClean() {
-    setConfirmOpen(false);
-    setCleaning(true);
+  async function openPreview() {
+    if (selected.size === 0) return;
+    setPreviewing(true);
     try {
-      const ids = Array.from(selected);
       const dry = await apiFetch('/api/cleaner/clean', {
         method: 'POST',
-        body: { itemIds: ids, dryRun: true },
+        body: { itemIds: Array.from(selected), dryRun: true },
       });
       if ((dry.preview || []).length === 0) {
         toast('No eligible items passed safety checks.', 'warning');
         return;
       }
+      setPreviewData(dry);
+      setConfirmOpen(true);
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      setPreviewing(false);
+    }
+  }
+
+  async function executeClean() {
+    if (!previewData?.previewId) return;
+    setConfirmOpen(false);
+    setCleaning(true);
+    try {
       const res = await apiFetch('/api/cleaner/clean', {
         method: 'POST',
-        body: { itemIds: dry.preview.map((p) => p.id), dryRun: false },
+        body: {
+          itemIds: previewData.preview.map((p) => p.id),
+          dryRun: false,
+          previewId: previewData.previewId,
+        },
       });
       setLastResult(res);
+      setPreviewData(null);
       if (res.updatedScan) {
         setScan(res.updatedScan);
       }
       setSelected(new Set());
-      toast(`Cleaned ${res.itemsCleaned} items — freed ${formatBytes(res.freedBytes)}!`);
+      if ((res.errors || []).length > 0) {
+        toast(`Cleaned ${res.itemsCleaned} items (${res.errors.length} skipped/changed)`, 'warning');
+      } else {
+        toast(`Cleaned ${res.itemsCleaned} items — freed ${formatBytes(res.freedBytes)}!`);
+      }
     } catch (err) {
       toast(err.message, 'error');
     } finally {
@@ -219,11 +247,11 @@ export default function CleanerPage({ user, telemetry, toast }) {
                   variant="danger"
                   size="lg"
                   icon={Trash2}
-                  disabled={selectedItems.length === 0 || cleaning}
-                  onClick={() => setConfirmOpen(true)}
+                  disabled={selectedItems.length === 0 || cleaning || previewing}
+                  onClick={openPreview}
                   className="bg-red-600 hover:bg-red-700 text-white border-transparent"
                 >
-                  {cleaning ? 'Cleaning...' : `Clean Selected (${formatBytes(selectedBytes)})`}
+                  {previewing ? 'Previewing...' : cleaning ? 'Cleaning...' : `Preview & Clean (${formatBytes(selectedBytes)})`}
                 </Button>
               </div>
             )}
@@ -366,37 +394,55 @@ export default function CleanerPage({ user, telemetry, toast }) {
         </div>
       )}
 
-      {/* Confirmation Modal */}
+      {/* Server-Verified Preview & Confirmation Modal */}
       <Modal
         open={confirmOpen}
-        onClose={() => setConfirmOpen(false)}
-        title="Confirm Disk Cleanup"
-        subtitle={`You are about to permanently clean ${selectedItems.length} item(s) and free approximately ${formatBytes(selectedBytes)}.`}
+        onClose={() => {
+          setConfirmOpen(false);
+          setPreviewData(null);
+        }}
+        title="Confirm Verified Disk Cleanup"
+        subtitle={`Review exact paths below: ${(previewData?.preview || []).length} eligible item(s), ${formatBytes((previewData?.preview || []).reduce((a, p) => a + (p.sizeBytes || 0), 0))}. Any item changed since preview will be refused.`}
       >
         <div className="space-y-4">
-          <div className="max-h-56 overflow-y-auto rounded-xl border border-[var(--border)] divide-y divide-[var(--border)] text-xs">
-            {selectedItems.map((it) => (
-              <div key={it.id} className="px-3 py-2 flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="font-medium text-[var(--text)] truncate">{it.label}</div>
-                  <div className="text-[10px] font-mono-num text-[var(--text-muted)] truncate">{it.path}</div>
+          <div className="max-h-60 overflow-y-auto rounded-xl border border-[var(--border)] divide-y divide-[var(--border)] text-xs">
+            {(previewData?.preview || []).map((p) => (
+              <div key={p.id} className="px-3 py-2 flex items-start justify-between gap-2">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="font-mono-num text-[var(--text)] break-all">{p.path}</span>
+                    <Badge tone={p.mode === 'trash' ? 'primary' : 'danger'}>
+                      {p.mode === 'trash' ? 'Trash' : 'Permanent'}
+                    </Badge>
+                  </div>
+                  {p.warning && (
+                    <div className="text-[11px] text-amber-600 dark:text-amber-300">{p.warning}</div>
+                  )}
                 </div>
-                <span className="font-mono-num font-semibold shrink-0">{formatBytes(it.sizeBytes)}</span>
+                <span className="font-mono-num font-semibold shrink-0">{formatBytes(p.sizeBytes)}</span>
               </div>
             ))}
           </div>
+          {(previewData?.errors || []).length > 0 && (
+            <div className="p-3 rounded-lg bg-[var(--danger-soft)] text-xs text-red-700 dark:text-red-300 space-y-1">
+              <div className="font-semibold">{previewData.errors.length} item(s) skipped by safety checks:</div>
+              {previewData.errors.slice(0, 5).map((e, i) => (
+                <div key={i} className="font-mono-num truncate">{e.path || e.id}: {e.error}</div>
+              ))}
+            </div>
+          )}
           <div className="p-3 rounded-lg bg-[var(--warning-soft)] text-xs text-amber-800 dark:text-amber-200">
-            Selected items will be removed permanently. Critical Linux system files and OS directories are never touched.
+            Items marked <strong>Trash</strong> can be restored from your Trash bin; items marked <strong>Permanent</strong> are deleted immediately.
           </div>
           <div className="flex justify-end gap-2">
-            <Button variant="secondary" onClick={() => setConfirmOpen(false)}>Cancel</Button>
+            <Button variant="secondary" onClick={() => { setConfirmOpen(false); setPreviewData(null); }}>Cancel</Button>
             <Button
               variant="danger"
               icon={Trash2}
               onClick={executeClean}
               className="bg-red-600 hover:bg-red-700 text-white border-transparent"
             >
-              Clean Now ({formatBytes(selectedBytes)})
+              Confirm Clean ({formatBytes((previewData?.preview || []).reduce((a, p) => a + (p.sizeBytes || 0), 0))})
             </Button>
           </div>
         </div>

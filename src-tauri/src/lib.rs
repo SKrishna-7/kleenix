@@ -80,7 +80,7 @@ async fn get_telemetry_current(engine: State<'_, KleenixEngine>) -> Result<Value
 fn kill_user_process(
     engine: State<'_, KleenixEngine>,
     pid: i32,
-    start_time: Option<u64>,
+    start_time: u64,
     signal: Option<String>,
 ) -> Result<Value, String> {
     let sig = signal.as_deref().unwrap_or("TERM");
@@ -111,7 +111,10 @@ fn boost_run(engine: State<'_, KleenixEngine>, targets: Vec<Value>) -> Value {
     let mut skipped = Vec::new();
     for t in targets {
         let pid = t.get("pid").and_then(Value::as_i64).unwrap_or(0) as i32;
-        let st = t.get("startTime").and_then(Value::as_u64);
+        let Some(st) = t.get("startTime").and_then(Value::as_u64) else {
+            skipped.push(json!({ "pid": pid, "reason": "Missing process start time; refresh list and retry." }));
+            continue;
+        };
         match kill_process(pid, st, "TERM") {
             Ok(res) => stopped.push(res),
             Err(e) => skipped.push(json!({ "pid": pid, "reason": e.to_string() })),
@@ -242,10 +245,11 @@ fn system_trash_file(
     engine: State<'_, KleenixEngine>,
     id: i64,
     dry_run: Option<bool>,
+    preview_id: Option<String>,
 ) -> Result<Value, String> {
     engine
         .scanner
-        .trash_file_by_id(id, dry_run.unwrap_or(false))
+        .trash_file_by_id(id, dry_run.unwrap_or(false), preview_id.as_deref())
         .map_err(err_str)
 }
 
@@ -263,7 +267,7 @@ async fn system_duplicates_scan(
     .map_err(err_str)
 }
 
-// ---------- JUNK CLEANER (ID-only + dry-run!) ----------
+// ---------- JUNK CLEANER (ID-only + preview-bound!) ----------
 #[tauri::command]
 fn cleaner_last(engine: State<'_, KleenixEngine>) -> Value {
     engine.cleaner.last_scan().unwrap_or(Value::Null)
@@ -283,10 +287,11 @@ async fn cleaner_clean(
     engine: State<'_, KleenixEngine>,
     item_ids: Vec<String>,
     dry_run: Option<bool>,
+    preview_id: Option<String>,
 ) -> Result<Value, String> {
     let cleaner = engine.cleaner.clone();
     let dry = dry_run.unwrap_or(false);
-    tokio::task::spawn_blocking(move || cleaner.clean(&item_ids, dry))
+    tokio::task::spawn_blocking(move || cleaner.clean(&item_ids, dry, preview_id.as_deref()))
         .await
         .map_err(err_str)?
         .map_err(err_str)
@@ -306,10 +311,11 @@ fn model_trash(
     engine: State<'_, KleenixEngine>,
     id: String,
     dry_run: Option<bool>,
+    preview_id: Option<String>,
 ) -> Result<Value, String> {
     engine
         .innovations
-        .trash_model(&id, dry_run.unwrap_or(false))
+        .trash_model(&id, dry_run.unwrap_or(false), preview_id.as_deref())
         .map_err(err_str)
 }
 
@@ -342,13 +348,16 @@ async fn graveyard_clean(
     engine: State<'_, KleenixEngine>,
     artifact_ids: Vec<String>,
     dry_run: Option<bool>,
+    preview_id: Option<String>,
 ) -> Result<Value, String> {
     let inno = engine.innovations.clone();
     let dry = dry_run.unwrap_or(false);
-    tokio::task::spawn_blocking(move || inno.clean_graveyard(&artifact_ids, dry))
-        .await
-        .map_err(err_str)?
-        .map_err(err_str)
+    tokio::task::spawn_blocking(move || {
+        inno.clean_graveyard(&artifact_ids, dry, preview_id.as_deref())
+    })
+    .await
+    .map_err(err_str)?
+    .map_err(err_str)
 }
 
 // ---------- LOCAL ALERTS (no webhooks) ----------
@@ -538,10 +547,27 @@ async fn app_check_update(
     serde_json::to_value(info).map_err(err_str)
 }
 
+pub fn is_safe_external_url(url: &str) -> bool {
+    if url.is_empty() || url.len() > 2048 {
+        return false;
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    true
+}
+
 #[tauri::command]
 fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
-    if !url.starts_with("https://") && !url.starts_with("http://") {
-        return Err("Only http/https links can be opened externally.".to_string());
+    if !is_safe_external_url(&url) {
+        return Err("Only valid https:// links can be opened externally.".to_string());
     }
     app.opener().open_url(&url, None::<&str>).map_err(err_str)
 }
@@ -694,5 +720,26 @@ pub fn run() {
 
     if let Err(err) = builder.run(tauri::generate_context!()) {
         eprintln!("Kleenix exited with error: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe_external_url;
+
+    #[test]
+    fn validates_https_external_urls() {
+        assert!(is_safe_external_url(
+            "https://github.com/SKrishna-7/kleenix"
+        ));
+        assert!(!is_safe_external_url("http://example.com"));
+        assert!(!is_safe_external_url("javascript:alert(1)"));
+        assert!(!is_safe_external_url("file:///etc/passwd"));
+        assert!(!is_safe_external_url("https://user:pass@example.com"));
+        assert!(!is_safe_external_url("https://example.com/bad\npath"));
+        assert!(!is_safe_external_url(&format!(
+            "https://example.com/{}",
+            "a".repeat(2050)
+        )));
     }
 }

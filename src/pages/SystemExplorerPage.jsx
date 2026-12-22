@@ -217,7 +217,7 @@ export default function SystemExplorerPage({ user, telemetry, toast }) {
       if (!window.confirm(`Move this file to Trash?\n\n${dry.path}\n(${formatBytes(dry.sizeBytes)})\n\nYou can restore it from Trash later.`)) return;
       const res = await apiFetch('/api/system/file/trash', {
         method: 'POST',
-        body: { id: file.id, dryRun: false },
+        body: { id: file.id, dryRun: false, previewId: dry.previewId },
       });
       toast(`Moved ${file.name} to Trash (reclaimed ${formatBytes(res.bytesFreed)})`);
       if (preview?.file?.path === file.path) setPreview(null);

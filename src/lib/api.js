@@ -21,14 +21,17 @@ export async function apiFetch(rawUrl, options = {}) {
     // Telemetry & processes
     if (path === '/api/telemetry/current') return await invoke('get_telemetry_current');
     if (path === '/api/telemetry/process/kill' && method === 'POST') {
+      if (body.startTime == null) {
+        throw new Error('Missing process start time; refresh process list and retry.');
+      }
       return await invoke('kill_user_process', {
         pid: Number(body.pid),
-        startTime: body.startTime ?? null,
+        startTime: Number(body.startTime),
         signal: body.signal || 'TERM',
       });
     }
 
-    // System scanner & explorer (ID-only Trash, zero file-content reads)
+    // System scanner & explorer (ID-only Trash + preview binding, zero file-content reads)
     if (path === '/api/system/scan' && method === 'POST') {
       return await invoke('system_scan_start', {
         rootPath: body.rootPath || null,
@@ -63,6 +66,7 @@ export async function apiFetch(rawUrl, options = {}) {
       return await invoke('system_trash_file', {
         id: Number(body.id),
         dryRun: Boolean(body.dryRun),
+        previewId: body.previewId || null,
       });
     }
     if (path === '/api/system/duplicates/scan' && method === 'POST') {
@@ -72,13 +76,14 @@ export async function apiFetch(rawUrl, options = {}) {
       });
     }
 
-    // Junk cleaner (ID-only + dry run!)
+    // Junk cleaner (ID-only + preview-bound!)
     if (path === '/api/cleaner/last') return await invoke('cleaner_last');
     if (path === '/api/cleaner/scan' && method === 'POST') return await invoke('cleaner_scan');
     if (path === '/api/cleaner/clean' && method === 'POST') {
       return await invoke('cleaner_clean', {
         itemIds: body.itemIds || [],
         dryRun: Boolean(body.dryRun),
+        previewId: body.previewId || null,
       });
     }
 
@@ -88,6 +93,7 @@ export async function apiFetch(rawUrl, options = {}) {
       return await invoke('model_trash', {
         id: String(body.id),
         dryRun: Boolean(body.dryRun),
+        previewId: body.previewId || null,
       });
     }
     if (path === '/api/innovations/time-machine') return await invoke('time_machine_get');
@@ -100,6 +106,7 @@ export async function apiFetch(rawUrl, options = {}) {
       return await invoke('graveyard_clean', {
         artifactIds: body.artifactIds || [],
         dryRun: Boolean(body.dryRun),
+        previewId: body.previewId || null,
       });
     }
     if (path === '/api/innovations/boost') {

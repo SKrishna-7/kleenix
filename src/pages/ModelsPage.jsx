@@ -34,12 +34,20 @@ export default function ModelsPage({ user, onNavigate, toast }) {
         method: 'POST',
         body: { id: model.id, dryRun: true },
       });
-      if (!window.confirm(`Move AI model to Trash?\n\n${preview.path}\n(${formatBytes(preview.sizeBytes)})\n\nYou can restore it from your Trash.`)) return;
+      const promptMsg =
+        preview.mode === 'ollama_rm'
+          ? `PERMANENT REMOVAL (skips Trash!)\n\n${preview.warning || `Run "ollama rm" on ${model.name}?`}\n\nSize: ${formatBytes(preview.sizeBytes)}\n\nContinue?`
+          : `Move AI model to Trash?\n\n${preview.path}\n(${formatBytes(preview.sizeBytes)})\n\nYou can restore it from your Trash.`;
+      if (!window.confirm(promptMsg)) return;
       const res = await apiFetch('/api/innovations/model/trash', {
         method: 'POST',
-        body: { id: model.id, dryRun: false },
+        body: { id: model.id, dryRun: false, previewId: preview.previewId },
       });
-      toast(`Moved ${model.name} to Trash — reclaimed ${formatBytes(res.bytesFreed)}`);
+      toast(
+        res.mode === 'ollama_rm'
+          ? `Removed ${model.name} via ollama rm (${formatBytes(res.bytesFreed)})`
+          : `Moved ${model.name} to Trash — reclaimed ${formatBytes(res.bytesFreed)}`
+      );
       load();
     } catch (err) {
       toast(err.message, 'error');
