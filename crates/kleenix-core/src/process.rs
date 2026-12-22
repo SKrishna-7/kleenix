@@ -1,10 +1,14 @@
 use crate::error::{AppError, AppResult};
+use rustix::fd::AsFd;
+use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::os::unix::fs::MetadataExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_CMD_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -43,7 +47,17 @@ pub struct CmdOutput {
     pub truncated: bool,
 }
 
-fn read_bounded(pipe: Option<impl Read + Send + 'static>, limit: usize) -> (String, bool) {
+fn set_nonblocking(fd: impl AsFd) {
+    if let Ok(flags) = fcntl_getfl(&fd) {
+        let _ = fcntl_setfl(&fd, flags | OFlags::NONBLOCK);
+    }
+}
+
+fn read_bounded_cancelable(
+    pipe: Option<impl Read + Send + 'static>,
+    limit: usize,
+    cancel: Arc<AtomicBool>,
+) -> (String, bool) {
     let Some(mut p) = pipe else {
         return (String::new(), false);
     };
@@ -51,6 +65,9 @@ fn read_bounded(pipe: Option<impl Read + Send + 'static>, limit: usize) -> (Stri
     let mut truncated = false;
     let mut chunk = [0u8; 8192];
     loop {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
         match p.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -64,6 +81,13 @@ fn read_bounded(pipe: Option<impl Read + Send + 'static>, limit: usize) -> (Stri
                     truncated = true;
                 }
             }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
@@ -71,7 +95,9 @@ fn read_bounded(pipe: Option<impl Read + Send + 'static>, limit: usize) -> (Stri
 }
 
 /// Runs an external program with explicit argv (never `sh -c`), bounded output capture,
-/// and a strict deadline timeout.
+/// non-blocking pipe readers, and a strict deadline timeout.
+/// On timeout, kills and waits the child, signals the reader threads to stop via `cancel`,
+/// and joins both threads without hanging even if a grandchild inherited the pipe fds.
 pub fn run_cmd_with_timeout(
     program: &str,
     args: &[&str],
@@ -95,14 +121,37 @@ pub fn run_cmd_with_timeout(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    if let Some(ref p) = stdout_pipe {
+        set_nonblocking(p);
+    }
+    if let Some(ref p) = stderr_pipe {
+        set_nonblocking(p);
+    }
 
-    let out_handle = std::thread::spawn(move || read_bounded(stdout_pipe, MAX_CMD_OUTPUT_BYTES));
-    let err_handle = std::thread::spawn(move || read_bounded(stderr_pipe, MAX_CMD_OUTPUT_BYTES));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_out = cancel.clone();
+    let cancel_err = cancel.clone();
+
+    let out_handle = std::thread::spawn(move || {
+        read_bounded_cancelable(stdout_pipe, MAX_CMD_OUTPUT_BYTES, cancel_out)
+    });
+    let err_handle = std::thread::spawn(move || {
+        read_bounded_cancelable(stderr_pipe, MAX_CMD_OUTPUT_BYTES, cancel_err)
+    });
 
     let start = Instant::now();
     loop {
         match child.try_wait()? {
             Some(status) => {
+                // Give readers a brief window to finish draining any buffered bytes, then stop
+                // cleanly even if a stray grandchild kept the pipe write end open.
+                let drain_deadline = Instant::now() + Duration::from_millis(200);
+                while (!out_handle.is_finished() || !err_handle.is_finished())
+                    && Instant::now() < drain_deadline
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                cancel.store(true, Ordering::Release);
                 let (stdout, out_trunc) = out_handle.join().unwrap_or_default();
                 let (stderr, err_trunc) = err_handle.join().unwrap_or_default();
                 return Ok(CmdOutput {
@@ -117,12 +166,15 @@ pub fn run_cmd_with_timeout(
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
+                    cancel.store(true, Ordering::Release);
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
                     return Err(AppError::CommandTimeout {
                         tool: program.to_string(),
                         secs: timeout.as_secs().max(1),
                     });
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(20));
             }
         }
     }
@@ -256,14 +308,44 @@ mod tests {
         );
         assert!(matches!(missing, Err(AppError::ToolMissing { .. })));
 
+        let start = Instant::now();
         let timed = run_cmd_with_timeout("sleep", &["5"], Duration::from_millis(120));
         assert!(matches!(timed, Err(AppError::CommandTimeout { .. })));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn timeout_joins_readers_without_hang_when_grandchild_holds_pipe() {
+        // Spawn a test process that starts a grandchild inheriting stdout/stderr,
+        // writes the grandchild PID to a temp file, and sleeps so we hit timeout.
+        // We clean up the grandchild at the end of the test.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pid_file = tmp.path().join("grandchild.pid");
+        let script = format!(
+            "import subprocess, time; p = subprocess.Popen(['sleep', '30']); open({:?}, 'w').write(str(p.pid)); time.sleep(30)",
+            pid_file.to_string_lossy()
+        );
+        let start = Instant::now();
+        let res = run_cmd_with_timeout("python3", &["-c", &script], Duration::from_millis(250));
+        assert!(matches!(res, Err(AppError::CommandTimeout { .. })));
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "timeout must join reader threads promptly even if grandchild holds pipe"
+        );
+        if let Ok(s) = fs::read_to_string(&pid_file) {
+            if let Ok(gpid) = s.trim().parse::<i32>() {
+                if let Some(gst) = read_process_start_time(gpid) {
+                    let _ = signal_process_safe(gpid, gst, "KILL");
+                }
+            }
+        }
     }
 
     #[test]
     fn bounds_command_output() {
         let cursor = std::io::Cursor::new(vec![b'x'; 200]);
-        let (out, trunc) = read_bounded(Some(cursor), 64);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (out, trunc) = read_bounded_cancelable(Some(cursor), 64, cancel);
         assert_eq!(out.len(), 64);
         assert!(trunc);
     }

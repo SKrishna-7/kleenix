@@ -1509,4 +1509,42 @@ mod tests {
         assert!(matches!(mismatch, Err(AppError::PreviewMismatch)));
         assert!(f.exists(), "file must remain intact on preview mismatch");
     }
+
+    #[test]
+    fn refuses_trash_inside_managed_caches() {
+        let (home, _data, scanner) = make_scanner();
+        let protected_rels = [
+            ".cache/huggingface/hub/models--org--m/blobs/weights.safetensors",
+            ".cache/huggingface/token",
+            ".cache/huggingface/stored_tokens",
+            ".cache/torch/hub/checkpoints/resnet.pt",
+            ".cache/google-chrome/Default/Cache/data_0",
+            ".cache/chromium/Default/Cache/data_0",
+            ".cache/BraveSoftware/Brave-Browser/Default/Cache/data_0",
+            ".cache/mozilla/firefox/abc/cache2/entry",
+            ".cache/pip/http/wheel.whl",
+            ".cache/yarn/v6/pkg.tgz",
+            ".cache/go-build/00/obj",
+            ".cache/uv/archive/pkg.whl",
+            ".cache/thumbnails/large/thumb.png",
+            ".cache/mesa_shader_cache/index",
+            ".npm/_cacache/index-v5/entry",
+            ".cargo/registry/cache/crate.crate",
+            ".local/share/pnpm/store/v3/file",
+            ".ollama/models/blobs/sha256-abc",
+        ];
+        for rel in protected_rels {
+            let p = home.path().join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"cache").unwrap();
+            let meta = fs::symlink_metadata(&p).unwrap();
+            let id = insert_scan_file(&scanner, &p, meta.dev() as i64, meta.ino() as i64, 5);
+            let res = scanner.trash_file_by_id(id, true, None);
+            assert!(
+                res.is_err(),
+                "System Explorer must refuse {rel}, got {res:?}"
+            );
+            assert!(p.exists(), "{rel} must stay untouched");
+        }
+    }
 }

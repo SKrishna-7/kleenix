@@ -249,6 +249,9 @@ impl SafetyPolicy {
     }
 
     /// Explicit roots eligible for Trash-only deletion from System Explorer.
+    /// Deliberately excludes `~/.cache` (and `~/.ollama`, `~/.npm`, `~/.cargo`, `~/.local`)
+    /// so System Explorer cannot bypass feature-specific rules for Hugging Face (`models--*`),
+    /// PyTorch, browser caches (running-app warnings), or package-manager caches.
     pub fn explorer_trash_roots(&self) -> Vec<PathBuf> {
         let h = &self.home_dir;
         vec![
@@ -256,7 +259,6 @@ impl SafetyPolicy {
             h.join("Videos"),
             h.join("Music"),
             h.join("Pictures"),
-            h.join(".cache"),
         ]
     }
 
