@@ -158,21 +158,25 @@ fn quick_search(engine: State<'_, KleenixEngine>, query: String) -> Value {
 
 // ---------- SYSTEM SCANNER (no file content reading!) ----------
 #[tauri::command]
-fn system_scan_start(
+async fn system_scan_start(
     engine: State<'_, KleenixEngine>,
     root_path: Option<String>,
     include_hidden: Option<bool>,
     exclude_paths: Option<Vec<String>>,
 ) -> Result<Value, String> {
+    let scanner = engine.scanner.clone();
     let default_root = engine.cfg.home_dir.display().to_string();
-    engine
-        .scanner
-        .start_scan(
-            root_path.as_deref().unwrap_or(&default_root),
-            include_hidden.unwrap_or(false),
-            exclude_paths.unwrap_or_default(),
-        )
-        .map_err(err_str)
+    tokio::task::spawn_blocking(move || {
+        scanner
+            .start_scan(
+                root_path.as_deref().unwrap_or(&default_root),
+                include_hidden.unwrap_or(false),
+                exclude_paths.unwrap_or_default(),
+            )
+            .map_err(err_str)
+    })
+    .await
+    .map_err(err_str)?
 }
 
 #[tauri::command]

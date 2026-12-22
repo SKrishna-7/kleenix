@@ -70,7 +70,7 @@ export default function SystemExplorerPage({ telemetry, toast }) {
         setCustomPath((p) => (p === '/' && ov.homeDir ? ov.homeDir : p));
       }
       if (ov.hasScan && ov.scan?.root_path) {
-        setDirPath((p) => p || ov.scan.root_path);
+        setDirPath((p) => (p && p.startsWith(ov.scan.root_path) ? p : ov.scan.root_path));
       }
     } catch {
       // ignore
@@ -179,10 +179,9 @@ export default function SystemExplorerPage({ telemetry, toast }) {
       });
       setScanStatus(res);
       setCustomPath(targetPath);
-      setDirPath(targetPath);
       toast(`Started scanning ${targetPath}`, 'info');
       if (!pollRef.current) {
-        pollRef.current = setInterval(pollStatus, 900);
+        pollRef.current = setInterval(pollStatus, 700);
       }
     } catch (err) {
       toast(err.message, 'error');
@@ -250,10 +249,25 @@ export default function SystemExplorerPage({ telemetry, toast }) {
   const isRunning = scanStatus?.status === 'running';
   const rootMount = telemetry?.storage?.root;
   const maxDirBytes = Math.max(1, ...(dirData?.children || []).map((d) => d.totalBytes));
-  const scanPct =
+  const walkPct =
     isRunning && rootMount?.usedBytes
-      ? Math.min(98, Math.round(((scanStatus.totalBytes || 0) / rootMount.usedBytes) * 100))
+      ? Math.min(1, (scanStatus.totalBytes || 0) / rootMount.usedBytes)
       : 0;
+  const scanPhase = scanStatus?.phase || 'walking';
+  const scanElapsedSec = scanStatus?.elapsedMs != null ? (scanStatus.elapsedMs / 1000).toFixed(1) : '0.0';
+  const scanProgressPct = !isRunning
+    ? 0
+    : scanPhase === 'walking'
+      ? Math.max(4, Math.round(walkPct * 42))
+      : scanPhase === 'aggregating'
+        ? 46
+        : scanPhase === 'saving'
+          ? scanStatus.saveKind === 'dirs'
+            ? 74 + Math.round(((scanStatus.dirsSaved || 0) / Math.max(1, scanStatus.dirsTotal || 1)) * 10)
+            : 48 + Math.round(((scanStatus.savedRows || 0) / Math.max(1, scanStatus.filesScanned || 1)) * 26)
+          : scanPhase === 'indexing'
+            ? 84 + Math.round(((scanStatus.indexesDone || 0) / Math.max(1, scanStatus.indexesTotal || 6)) * 13)
+            : 98;
 
   const browseSegments = (browsePath || '/').split('/').filter(Boolean);
 
@@ -313,35 +327,34 @@ export default function SystemExplorerPage({ telemetry, toast }) {
             <div className="flex items-center justify-between gap-2 text-xs">
               <span className="font-semibold text-[var(--primary-text)] flex items-center gap-2">
                 <span className="w-2 h-2 rounded-full bg-[var(--primary)] animate-ping" />
-                {scanStatus.phase === 'saving'
-                  ? `Saving index (${Number(scanStatus.savedRows || 0).toLocaleString()} / ${Number(scanStatus.filesScanned || 0).toLocaleString()} files)...`
-                  : scanStatus.phase === 'aggregating'
+                {scanPhase === 'saving'
+                  ? scanStatus.saveKind === 'dirs'
+                    ? `Saving folders (${Number(scanStatus.dirsSaved || 0).toLocaleString()} / ${Number(scanStatus.dirsTotal || 0).toLocaleString()})...`
+                    : `Saving files (${Number(scanStatus.savedRows || 0).toLocaleString()} / ${Number(scanStatus.filesScanned || 0).toLocaleString()})...`
+                  : scanPhase === 'aggregating'
                     ? `Calculating folder sizes for ${scanStatus.rootPath}...`
-                    : scanStatus.phase === 'cleanup'
-                      ? 'Finalizing and cleaning previous scan index...'
-                      : `Scanning ${scanStatus.rootPath}...`}
+                    : scanPhase === 'indexing'
+                      ? `Building search indexes (${scanStatus.indexesDone || 0} / ${scanStatus.indexesTotal || 6})...`
+                      : scanPhase === 'cleanup'
+                        ? 'Finalizing scan index...'
+                        : `Scanning ${scanStatus.rootPath}...`}
               </span>
               <span className="font-mono-num text-[var(--text)]">
-                {scanStatus.filesScanned?.toLocaleString()} files • {scanStatus.dirsScanned?.toLocaleString()} dirs •{' '}
+                {scanElapsedSec}s • {scanStatus.filesScanned?.toLocaleString()} files • {scanStatus.dirsScanned?.toLocaleString()} dirs •{' '}
                 <strong>{formatBytes(scanStatus.totalBytes)}</strong>
               </span>
             </div>
-            <ProgressBar
-              value={
-                scanStatus.phase === 'saving' && scanStatus.filesScanned
-                  ? Math.min(99, Math.round(((scanStatus.savedRows || 0) / scanStatus.filesScanned) * 100))
-                  : scanStatus.phase === 'cleanup'
-                    ? 99
-                    : scanPct || 15
-              }
-              height="h-1.5"
-            />
+            <ProgressBar value={scanProgressPct} height="h-1.5" />
             <div className="text-[11px] font-mono-num text-[var(--text-muted)] truncate">
-              {scanStatus.phase === 'saving'
-                ? 'Writing indexed metadata in chunks — UI remains responsive'
-                : scanStatus.phase === 'cleanup'
-                  ? 'Compact & checkpointing SQLite WAL'
-                  : scanStatus.currentPath}
+              {scanPhase === 'saving'
+                ? 'Staging index without blocking previous results — UI remains responsive'
+                : scanPhase === 'indexing'
+                  ? 'Creating sorted SQLite B-tree indexes in bulk'
+                  : scanPhase === 'cleanup'
+                    ? 'Swapping new scan index into place atomically'
+                    : scanPhase === 'aggregating'
+                      ? 'Rolling up allocated directory sizes bottom-up'
+                      : scanStatus.currentPath}
             </div>
           </div>
         )}

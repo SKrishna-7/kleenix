@@ -142,7 +142,8 @@ impl Database {
                   completed_at TEXT,
                   elapsed_ms INTEGER NOT NULL DEFAULT 0,
                   truncated INTEGER NOT NULL DEFAULT 0,
-                  note TEXT DEFAULT ''
+                  note TEXT DEFAULT '',
+                  summary_json TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS sys_files (
@@ -190,6 +191,7 @@ impl Database {
         })?;
 
         self.ensure_column("sys_scans", "truncated", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("sys_scans", "summary_json", "TEXT")?;
         self.ensure_column("sys_files", "allocated_bytes", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("sys_files", "dev", "INTEGER DEFAULT 0")?;
         self.ensure_column("sys_files", "ino", "INTEGER DEFAULT 0")?;
@@ -197,16 +199,45 @@ impl Database {
         self.with_conn(|conn| {
             conn.execute_batch(
                 "DROP INDEX IF EXISTS idx_sys_files_scan_name;
+                 DROP TABLE IF EXISTS sys_files_staging;
+                 DROP TABLE IF EXISTS sys_dirs_staging;
                  CREATE INDEX IF NOT EXISTS idx_deletion_created ON deletion_logs(created_at DESC);
                  CREATE INDEX IF NOT EXISTS idx_metrics_ts ON metrics_history(ts DESC);
-                 CREATE INDEX IF NOT EXISTS idx_sys_files_scan_alloc ON sys_files(scan_id, allocated_bytes DESC);
-                 CREATE INDEX IF NOT EXISTS idx_sys_files_scan_size ON sys_files(scan_id, size_bytes DESC);
-                 CREATE INDEX IF NOT EXISTS idx_sys_files_scan_cat ON sys_files(scan_id, category, size_bytes DESC);
-                 CREATE INDEX IF NOT EXISTS idx_sys_files_scan_parent ON sys_files(scan_id, parent_dir);
-                 CREATE INDEX IF NOT EXISTS idx_sys_dirs_scan_parent ON sys_dirs(scan_id, parent_dir, total_bytes DESC);
-                 CREATE INDEX IF NOT EXISTS idx_sys_dirs_scan_total ON sys_dirs(scan_id, total_bytes DESC);
                  CREATE INDEX IF NOT EXISTS idx_disk_snapshots_created ON disk_snapshots(created_at DESC);",
             )?;
+            // Only create canonical sys_files/sys_dirs indexes if the table has none
+            // (staging swaps alternate `_a`/`_b` index suffixes so zero-downtime builds
+            // never collide with live index names).
+            let sys_files_idx_count: i64 = {
+                let mut stmt = conn.prepare("PRAGMA index_list(sys_files)")?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows.len() as i64
+            };
+            if sys_files_idx_count < 4 {
+                conn.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_sys_files_scan_alloc ON sys_files(scan_id, allocated_bytes DESC);
+                     CREATE INDEX IF NOT EXISTS idx_sys_files_scan_size ON sys_files(scan_id, size_bytes DESC);
+                     CREATE INDEX IF NOT EXISTS idx_sys_files_scan_cat ON sys_files(scan_id, category, size_bytes DESC);
+                     CREATE INDEX IF NOT EXISTS idx_sys_files_scan_parent ON sys_files(scan_id, parent_dir);",
+                )?;
+            }
+            let sys_dirs_idx_count: i64 = {
+                let mut stmt = conn.prepare("PRAGMA index_list(sys_dirs)")?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .filter_map(Result::ok)
+                    .filter(|name| !name.starts_with("sqlite_autoindex_"))
+                    .count();
+                rows as i64
+            };
+            if sys_dirs_idx_count < 2 {
+                conn.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_sys_dirs_scan_parent ON sys_dirs(scan_id, parent_dir, total_bytes DESC);
+                     CREATE INDEX IF NOT EXISTS idx_sys_dirs_scan_total ON sys_dirs(scan_id, total_bytes DESC);",
+                )?;
+            }
             let stale = conn.execute(
                 "UPDATE sys_scans
                  SET status = 'interrupted', note = 'App exited before scan finished'

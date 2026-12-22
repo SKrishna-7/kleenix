@@ -157,7 +157,6 @@ impl SystemScanner {
         let root_dev = root_meta.dev();
         let root_str = root_path.to_string_lossy().to_string();
         let scan_id = Uuid::new_v4().to_string();
-        let started_at = Utc::now().to_rfc3339();
 
         self.cancelled.store(false, Ordering::SeqCst);
         let initial = json!({
@@ -168,6 +167,10 @@ impl SystemScanner {
             "filesScanned": 0,
             "dirsScanned": 0,
             "savedRows": 0,
+            "dirsSaved": 0,
+            "dirsTotal": 0,
+            "indexesDone": 0,
+            "indexesTotal": 6,
             "totalBytes": 0,
             "errorCount": 0,
             "elapsedMs": 0,
@@ -178,14 +181,6 @@ impl SystemScanner {
             *g = Some(initial.clone());
         }
 
-        if let Err(err) = self.db.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO sys_scans (id, root_path, status, started_at) VALUES (?, ?, 'running', ?)",
-                params![scan_id, root_str, started_at],
-            )
-        }) {
-            tracing::error!(scan_id = %scan_id, error = %err, "failed to record scan start row");
-        }
         tracing::info!(scan_id = %scan_id, root = %root_str, include_hidden = include_hidden, "starting system scan");
 
         let scanner = self.clone();
@@ -253,12 +248,14 @@ impl SystemScanner {
             },
         );
 
+        let started_at = Utc::now().to_rfc3339();
         let mut total_bytes: i64 = 0;
         let mut dirs_scanned: i64 = 1;
         let mut error_count: i64 = 0;
         let mut truncated = false;
         let mut skipped_cross_mount: u64 = 0;
         let is_scanning_root = root_path == Path::new("/");
+        let mut last_progress = Instant::now();
 
         let walker = WalkDir::new(&root_path)
             .skip_hidden(!include_hidden)
@@ -351,6 +348,21 @@ impl SystemScanner {
                     }
                     dirs_scanned += 1;
                 }
+                if last_progress.elapsed().as_millis() >= 150 {
+                    last_progress = Instant::now();
+                    if let Ok(mut g) = self.active.lock() {
+                        if let Some(a) = g.as_mut().and_then(Value::as_object_mut) {
+                            a.insert("filesScanned".to_string(), json!(files.len()));
+                            a.insert("dirsScanned".to_string(), json!(dirs_scanned));
+                            a.insert("totalBytes".to_string(), json!(total_bytes));
+                            a.insert("currentPath".to_string(), json!(p_str));
+                            a.insert(
+                                "elapsedMs".to_string(),
+                                json!(start.elapsed().as_millis() as u64),
+                            );
+                        }
+                    }
+                }
                 continue;
             }
             if !entry.file_type.is_file() {
@@ -405,6 +417,14 @@ impl SystemScanner {
                 d.file_count += 1;
             }
 
+            let need_progress = (files.len() + 1).is_multiple_of(2000)
+                || last_progress.elapsed().as_millis() >= 150;
+            let progress_path = if need_progress {
+                Some(p_str.clone())
+            } else {
+                None
+            };
+
             files.push(FileRec {
                 path: p_str,
                 parent_dir: parent,
@@ -420,12 +440,14 @@ impl SystemScanner {
                 ino: meta.ino() as i64,
             });
 
-            if files.len().is_multiple_of(5000) {
+            if let Some(cur_path) = progress_path {
+                last_progress = Instant::now();
                 if let Ok(mut g) = self.active.lock() {
                     if let Some(a) = g.as_mut().and_then(Value::as_object_mut) {
                         a.insert("filesScanned".to_string(), json!(files.len()));
                         a.insert("dirsScanned".to_string(), json!(dirs_scanned));
                         a.insert("totalBytes".to_string(), json!(total_bytes));
+                        a.insert("currentPath".to_string(), json!(cur_path));
                         a.insert(
                             "elapsedMs".to_string(),
                             json!(start.elapsed().as_millis() as u64),
@@ -482,6 +504,50 @@ impl SystemScanner {
             }
         }
 
+        // Precompute category totals and size buckets in memory (~5 ms for 850k files)
+        // so overview() loads instantaneously without full-table random I/O.
+        let mut cat_map: HashMap<&'static str, (i64, i64)> = HashMap::new();
+        let mut b_gt1g = (0i64, 0i64);
+        let mut b_100m = (0i64, 0i64);
+        let mut b_10m = (0i64, 0i64);
+        let mut b_lt10m = (0i64, 0i64);
+        for f in &files {
+            let entry = cat_map.entry(f.category).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(f.alloc_bytes);
+            if f.size_bytes >= 1_073_741_824 {
+                b_gt1g.0 += 1;
+                b_gt1g.1 = b_gt1g.1.saturating_add(f.alloc_bytes);
+            } else if f.size_bytes >= 104_857_600 {
+                b_100m.0 += 1;
+                b_100m.1 = b_100m.1.saturating_add(f.alloc_bytes);
+            } else if f.size_bytes >= 10_485_760 {
+                b_10m.0 += 1;
+                b_10m.1 = b_10m.1.saturating_add(f.alloc_bytes);
+            } else {
+                b_lt10m.0 += 1;
+                b_lt10m.1 = b_lt10m.1.saturating_add(f.alloc_bytes);
+            }
+        }
+        let mut by_category: Vec<(&'static str, i64, i64)> = cat_map
+            .into_iter()
+            .map(|(cat, (cnt, bytes))| (cat, cnt, bytes))
+            .collect();
+        by_category.sort_by(|a, b| b.2.cmp(&a.2));
+        let summary_json = json!({
+            "byCategory": by_category
+                .into_iter()
+                .map(|(cat, count, bytes)| json!({ "category": cat, "count": count, "bytes": bytes }))
+                .collect::<Vec<_>>(),
+            "sizeBuckets": [
+                { "label": "> 1 GB", "count": b_gt1g.0, "bytes": b_gt1g.1, "color": "#ef4444" },
+                { "label": "100 MB – 1 GB", "count": b_100m.0, "bytes": b_100m.1, "color": "#f59e0b" },
+                { "label": "10 – 100 MB", "count": b_10m.0, "bytes": b_10m.1, "color": "#4f46e5" },
+                { "label": "< 10 MB", "count": b_lt10m.0, "bytes": b_lt10m.1, "color": "#10b981" },
+            ],
+        })
+        .to_string();
+
         let files_scanned = files.len() as i64;
         let mut note_parts = Vec::new();
         if truncated {
@@ -497,67 +563,139 @@ impl SystemScanner {
         }
         let note = note_parts.join(" • ");
 
+        let dirs_total = dirs.len();
         if let Ok(mut g) = self.active.lock() {
             if let Some(a) = g.as_mut().and_then(Value::as_object_mut) {
                 a.insert("phase".to_string(), json!("saving"));
+                a.insert("saveKind".to_string(), json!("files"));
                 a.insert("savedRows".to_string(), json!(0));
+                a.insert("dirsSaved".to_string(), json!(0));
+                a.insert("dirsTotal".to_string(), json!(dirs_total));
+                a.insert(
+                    "elapsedMs".to_string(),
+                    json!(start.elapsed().as_millis() as u64),
+                );
             }
         }
 
         const SAVE_CHUNK: usize = 25_000;
-        const DELETE_CHUNK: usize = 50_000;
         let mut cancelled_during_save = self.cancelled.load(Ordering::SeqCst);
+        let save_start = Instant::now();
+        let mut index_ms: i64 = 0;
+        let mut swap_ms: i64 = 0;
 
         let persist_res: AppResult<()> = (|| {
             let mut conn = self.db.open_writer()?;
+            conn.execute(
+                "INSERT OR IGNORE INTO sys_scans (id, root_path, status, started_at) VALUES (?, ?, 'running', ?)",
+                params![scan_id, root_str, started_at],
+            )?;
 
-            if !cancelled_during_save {
-                let mut saved: usize = 0;
-                for chunk in files.chunks(SAVE_CHUNK) {
-                    if self.cancelled.load(Ordering::SeqCst) {
-                        cancelled_during_save = true;
-                        break;
+            if cancelled_during_save {
+                let completed_at = Utc::now().to_rfc3339();
+                let elapsed_ms = start.elapsed().as_millis() as i64;
+                conn.execute(
+                    "UPDATE sys_scans SET status = 'cancelled', files_scanned = ?, dirs_scanned = ?, total_bytes = ?,
+                            error_count = ?, completed_at = ?, elapsed_ms = ?, truncated = ?, note = 'Scan cancelled by user'
+                     WHERE id = ?",
+                    params![
+                        files_scanned, dirs_scanned, total_bytes,
+                        error_count, completed_at, elapsed_ms, i64::from(truncated), scan_id
+                    ],
+                )?;
+                return Ok(());
+            }
+
+            // Build the new scan inside unindexed staging tables so inserts are sequential
+            // heap appends and cancelling leaves the previous completed scan intact.
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS sys_files_staging;
+                 DROP TABLE IF EXISTS sys_dirs_staging;
+                 CREATE TABLE sys_files_staging (
+                   id INTEGER PRIMARY KEY,
+                   scan_id TEXT NOT NULL,
+                   path TEXT NOT NULL,
+                   parent_dir TEXT NOT NULL,
+                   name TEXT NOT NULL,
+                   ext TEXT NOT NULL DEFAULT '',
+                   category TEXT NOT NULL DEFAULT 'other',
+                   size_bytes INTEGER NOT NULL DEFAULT 0,
+                   allocated_bytes INTEGER NOT NULL DEFAULT 0,
+                   mtime_ms INTEGER NOT NULL DEFAULT 0,
+                   uid INTEGER DEFAULT 0,
+                   mode INTEGER DEFAULT 0,
+                   dev INTEGER DEFAULT 0,
+                   ino INTEGER DEFAULT 0
+                 );
+                 CREATE TABLE sys_dirs_staging (
+                   scan_id TEXT NOT NULL,
+                   path TEXT NOT NULL,
+                   parent_dir TEXT NOT NULL,
+                   name TEXT NOT NULL,
+                   own_bytes INTEGER NOT NULL DEFAULT 0,
+                   total_bytes INTEGER NOT NULL DEFAULT 0,
+                   file_count INTEGER NOT NULL DEFAULT 0,
+                   dir_count INTEGER NOT NULL DEFAULT 0,
+                   PRIMARY KEY (scan_id, path)
+                 );",
+            )?;
+
+            let mut saved: usize = 0;
+            for chunk in files.chunks(SAVE_CHUNK) {
+                if self.cancelled.load(Ordering::SeqCst) {
+                    cancelled_during_save = true;
+                    break;
+                }
+                let tx = conn.transaction()?;
+                {
+                    let mut fstmt = tx.prepare(
+                        "INSERT INTO sys_files_staging (scan_id, path, parent_dir, name, ext, category, size_bytes, allocated_bytes, mtime_ms, uid, mode, dev, ino)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    )?;
+                    for f in chunk {
+                        fstmt.execute(params![
+                            scan_id,
+                            f.path,
+                            f.parent_dir,
+                            f.name,
+                            f.ext,
+                            f.category,
+                            f.size_bytes,
+                            f.alloc_bytes,
+                            f.mtime_ms,
+                            f.uid,
+                            f.mode,
+                            f.dev,
+                            f.ino
+                        ])?;
                     }
-                    let tx = conn.transaction()?;
-                    {
-                        let mut fstmt = tx.prepare(
-                            "INSERT INTO sys_files (scan_id, path, parent_dir, name, ext, category, size_bytes, allocated_bytes, mtime_ms, uid, mode, dev, ino)
-                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        )?;
-                        for f in chunk {
-                            fstmt.execute(params![
-                                scan_id,
-                                f.path,
-                                f.parent_dir,
-                                f.name,
-                                f.ext,
-                                f.category,
-                                f.size_bytes,
-                                f.alloc_bytes,
-                                f.mtime_ms,
-                                f.uid,
-                                f.mode,
-                                f.dev,
-                                f.ino
-                            ])?;
-                        }
-                    }
-                    tx.commit()?;
-                    saved += chunk.len();
-                    if let Ok(mut g) = self.active.lock() {
-                        if let Some(a) = g.as_mut().and_then(Value::as_object_mut) {
-                            a.insert("savedRows".to_string(), json!(saved));
-                            a.insert(
-                                "elapsedMs".to_string(),
-                                json!(start.elapsed().as_millis() as u64),
-                            );
-                        }
+                }
+                tx.commit()?;
+                saved += chunk.len();
+                if let Ok(mut g) = self.active.lock() {
+                    if let Some(a) = g.as_mut().and_then(Value::as_object_mut) {
+                        a.insert("savedRows".to_string(), json!(saved));
+                        a.insert(
+                            "elapsedMs".to_string(),
+                            json!(start.elapsed().as_millis() as u64),
+                        );
                     }
                 }
             }
 
             if !cancelled_during_save {
+                if let Ok(mut g) = self.active.lock() {
+                    if let Some(a) = g.as_mut().and_then(Value::as_object_mut) {
+                        a.insert("saveKind".to_string(), json!("dirs"));
+                        a.insert("dirsSaved".to_string(), json!(0));
+                        a.insert(
+                            "elapsedMs".to_string(),
+                            json!(start.elapsed().as_millis() as u64),
+                        );
+                    }
+                }
                 let dir_entries: Vec<(&String, &DirAgg)> = dirs.iter().collect();
+                let mut dirs_saved: usize = 0;
                 for chunk in dir_entries.chunks(SAVE_CHUNK) {
                     if self.cancelled.load(Ordering::SeqCst) {
                         cancelled_during_save = true;
@@ -566,7 +704,7 @@ impl SystemScanner {
                     let tx = conn.transaction()?;
                     {
                         let mut dstmt = tx.prepare(
-                            "INSERT OR REPLACE INTO sys_dirs (scan_id, path, parent_dir, name, own_bytes, total_bytes, file_count, dir_count)
+                            "INSERT INTO sys_dirs_staging (scan_id, path, parent_dir, name, own_bytes, total_bytes, file_count, dir_count)
                              VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                         )?;
                         for (path, d) in chunk {
@@ -583,22 +721,26 @@ impl SystemScanner {
                         }
                     }
                     tx.commit()?;
+                    dirs_saved += chunk.len();
+                    if let Ok(mut g) = self.active.lock() {
+                        if let Some(a) = g.as_mut().and_then(Value::as_object_mut) {
+                            a.insert("dirsSaved".to_string(), json!(dirs_saved));
+                            a.insert(
+                                "elapsedMs".to_string(),
+                                json!(start.elapsed().as_millis() as u64),
+                            );
+                        }
+                    }
                 }
             }
 
             if cancelled_during_save {
+                let _ = conn.execute_batch(
+                    "DROP TABLE IF EXISTS sys_files_staging;
+                     DROP TABLE IF EXISTS sys_dirs_staging;",
+                );
                 let completed_at = Utc::now().to_rfc3339();
                 let elapsed_ms = start.elapsed().as_millis() as i64;
-                loop {
-                    let deleted = conn.execute(
-                        "DELETE FROM sys_files WHERE id IN (SELECT id FROM sys_files WHERE scan_id = ? LIMIT ?)",
-                        params![scan_id, DELETE_CHUNK as i64],
-                    )?;
-                    if deleted == 0 {
-                        break;
-                    }
-                }
-                conn.execute("DELETE FROM sys_dirs WHERE scan_id = ?", params![scan_id])?;
                 conn.execute(
                     "UPDATE sys_scans SET status = 'cancelled', files_scanned = ?, dirs_scanned = ?, total_bytes = ?,
                             error_count = ?, completed_at = ?, elapsed_ms = ?, truncated = ?, note = 'Scan cancelled by user'
@@ -611,52 +753,127 @@ impl SystemScanner {
                 return Ok(());
             }
 
-            let completed_at = Utc::now().to_rfc3339();
-            let elapsed_ms = start.elapsed().as_millis() as i64;
-            conn.execute(
-                "UPDATE sys_scans SET status = 'completed', files_scanned = ?, dirs_scanned = ?, total_bytes = ?,
-                        error_count = ?, completed_at = ?, elapsed_ms = ?, truncated = ?, note = ?
-                 WHERE id = ?",
-                params![
-                    files_scanned, dirs_scanned, total_bytes,
-                    error_count, completed_at, elapsed_ms, i64::from(truncated), note, scan_id
-                ],
-            )?;
+            // Build all secondary indexes in bulk before swapping (much faster than
+            // maintaining live B-trees per row, and keeps the previous scan readable).
+            if let Ok(mut g) = self.active.lock() {
+                if let Some(a) = g.as_mut().and_then(Value::as_object_mut) {
+                    a.insert("phase".to_string(), json!("indexing"));
+                    a.insert("indexesDone".to_string(), json!(0));
+                    a.insert("indexesTotal".to_string(), json!(6));
+                    a.insert(
+                        "elapsedMs".to_string(),
+                        json!(start.elapsed().as_millis() as u64),
+                    );
+                }
+            }
+            let idx_start = Instant::now();
+            let existing_has_b: bool = {
+                let mut stmt = conn.prepare("PRAGMA index_list(sys_files)")?;
+                let names = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .filter_map(Result::ok)
+                    .collect::<Vec<_>>();
+                names.iter().any(|n| n.ends_with("_b"))
+            };
+            let files_suffix = if existing_has_b { "_a" } else { "_b" };
+            let dirs_has_b: bool = {
+                let mut stmt = conn.prepare("PRAGMA index_list(sys_dirs)")?;
+                let names = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .filter_map(Result::ok)
+                    .collect::<Vec<_>>();
+                names.iter().any(|n| n.ends_with("_b"))
+            };
+            let dirs_suffix = if dirs_has_b { "_a" } else { "_b" };
 
-            // Keep only the latest completed scan in sys_files/sys_dirs (Time Machine history
-            // lives in disk_snapshots) so the SQLite DB stays compact and fast.
+            let index_stmts = [
+                format!("CREATE INDEX idx_sys_files_scan_alloc{files_suffix} ON sys_files_staging(scan_id, allocated_bytes DESC)"),
+                format!("CREATE INDEX idx_sys_files_scan_size{files_suffix} ON sys_files_staging(scan_id, size_bytes DESC)"),
+                format!("CREATE INDEX idx_sys_files_scan_cat{files_suffix} ON sys_files_staging(scan_id, category, size_bytes DESC)"),
+                format!("CREATE INDEX idx_sys_files_scan_parent{files_suffix} ON sys_files_staging(scan_id, parent_dir)"),
+                format!("CREATE INDEX idx_sys_dirs_scan_parent{dirs_suffix} ON sys_dirs_staging(scan_id, parent_dir, total_bytes DESC)"),
+                format!("CREATE INDEX idx_sys_dirs_scan_total{dirs_suffix} ON sys_dirs_staging(scan_id, total_bytes DESC)"),
+            ];
+            for (idx, sql) in index_stmts.iter().enumerate() {
+                if self.cancelled.load(Ordering::SeqCst) {
+                    cancelled_during_save = true;
+                    break;
+                }
+                conn.execute_batch(sql)?;
+                if let Ok(mut g) = self.active.lock() {
+                    if let Some(a) = g.as_mut().and_then(Value::as_object_mut) {
+                        a.insert("indexesDone".to_string(), json!(idx + 1));
+                        a.insert(
+                            "elapsedMs".to_string(),
+                            json!(start.elapsed().as_millis() as u64),
+                        );
+                    }
+                }
+            }
+            index_ms = idx_start.elapsed().as_millis() as i64;
+
+            if cancelled_during_save {
+                let _ = conn.execute_batch(
+                    "DROP TABLE IF EXISTS sys_files_staging;
+                     DROP TABLE IF EXISTS sys_dirs_staging;",
+                );
+                let completed_at = Utc::now().to_rfc3339();
+                let elapsed_ms = start.elapsed().as_millis() as i64;
+                conn.execute(
+                    "UPDATE sys_scans SET status = 'cancelled', files_scanned = ?, dirs_scanned = ?, total_bytes = ?,
+                            error_count = ?, completed_at = ?, elapsed_ms = ?, truncated = ?, note = 'Scan cancelled by user'
+                     WHERE id = ?",
+                    params![
+                        files_scanned, dirs_scanned, total_bytes,
+                        error_count, completed_at, elapsed_ms, i64::from(truncated), scan_id
+                    ],
+                )?;
+                return Ok(());
+            }
+
             if let Ok(mut g) = self.active.lock() {
                 if let Some(a) = g.as_mut().and_then(Value::as_object_mut) {
                     a.insert("phase".to_string(), json!("cleanup"));
+                    a.insert(
+                        "elapsedMs".to_string(),
+                        json!(start.elapsed().as_millis() as u64),
+                    );
                 }
-            }
-            let old_ids: Vec<String> = {
-                let mut stmt = conn.prepare(
-                    "SELECT id FROM sys_scans WHERE id != ? ORDER BY started_at DESC LIMIT 100",
-                )?;
-                let res = stmt
-                    .query_map(params![scan_id], |r| r.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                res
-            };
-            for oid in old_ids {
-                loop {
-                    let deleted = conn.execute(
-                        "DELETE FROM sys_files WHERE id IN (SELECT id FROM sys_files WHERE scan_id = ? LIMIT ?)",
-                        params![oid, DELETE_CHUNK as i64],
-                    )?;
-                    if deleted == 0 {
-                        break;
-                    }
-                }
-                conn.execute("DELETE FROM sys_dirs WHERE scan_id = ?", params![oid])?;
-                conn.execute("DELETE FROM sys_scans WHERE id = ?", params![oid])?;
             }
 
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            // Atomically replace the previous scan tables in one transaction; DROP TABLE
+            // avoids deleting 850k rows one by one across 4 live B-tree indexes.
+            let swap_start = Instant::now();
+            let completed_at = Utc::now().to_rfc3339();
+            let elapsed_ms = start.elapsed().as_millis() as i64;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS sys_files;
+                 ALTER TABLE sys_files_staging RENAME TO sys_files;
+                 DROP TABLE IF EXISTS sys_dirs;
+                 ALTER TABLE sys_dirs_staging RENAME TO sys_dirs;",
+            )?;
+            tx.execute("DELETE FROM sys_scans WHERE id != ?", params![scan_id])?;
+            tx.execute(
+                "UPDATE sys_scans SET status = 'completed', files_scanned = ?, dirs_scanned = ?, total_bytes = ?,
+                        error_count = ?, completed_at = ?, elapsed_ms = ?, truncated = ?, note = ?, summary_json = ?
+                 WHERE id = ?",
+                params![
+                    files_scanned, dirs_scanned, total_bytes,
+                    error_count, completed_at, elapsed_ms, i64::from(truncated), note, summary_json, scan_id
+                ],
+            )?;
+            tx.commit()?;
+            swap_ms = swap_start.elapsed().as_millis() as i64;
+
+            // Invalidate any trash previews issued against the replaced scan's row IDs.
+            if let Ok(mut pv) = self.previews.lock() {
+                pv.clear();
+            }
             Ok(())
         })();
 
+        let save_ms = save_start.elapsed().as_millis() as i64;
         let elapsed_ms = start.elapsed().as_millis() as i64;
         let final_status = if cancelled_during_save {
             "cancelled"
@@ -668,12 +885,16 @@ impl SystemScanner {
             Err(err) => {
                 tracing::error!(scan_id = %scan_id, error = %err, "failed to persist scan results");
                 let err_note = format!("Failed to save scan results: {err}");
-                let _ = self.db.with_conn(|c| {
-                    c.execute(
+                if let Ok(c) = self.db.open_writer() {
+                    let _ = c.execute_batch(
+                        "DROP TABLE IF EXISTS sys_files_staging;
+                         DROP TABLE IF EXISTS sys_dirs_staging;",
+                    );
+                    let _ = c.execute(
                         "UPDATE sys_scans SET status = 'error', completed_at = ?, elapsed_ms = ?, note = ? WHERE id = ?",
                         params![Utc::now().to_rfc3339(), elapsed_ms, err_note, scan_id],
-                    )
-                });
+                    );
+                }
                 ("error".to_string(), err_note)
             }
         };
@@ -682,13 +903,19 @@ impl SystemScanner {
             scan_id = %scan_id,
             status = %reported_status,
             files = files_scanned,
+            dirs = dirs_scanned,
             bytes = total_bytes,
             truncated = truncated,
             walk_ms = walk_ms,
+            save_ms = save_ms,
+            index_ms = index_ms,
+            swap_ms = swap_ms,
             elapsed_ms = elapsed_ms,
             "system scan finished"
         );
 
+        // Publish completion to the UI before running a passive WAL checkpoint so
+        // the progress bar never hangs at 99%.
         if let Ok(mut g) = self.active.lock() {
             *g = Some(json!({
                 "id": scan_id,
@@ -698,6 +925,10 @@ impl SystemScanner {
                 "filesScanned": files_scanned,
                 "dirsScanned": dirs_scanned,
                 "savedRows": if reported_status == "completed" { files_scanned } else { 0 },
+                "dirsSaved": if reported_status == "completed" { dirs_total } else { 0 },
+                "dirsTotal": dirs_total,
+                "indexesDone": if reported_status == "completed" { 6 } else { 0 },
+                "indexesTotal": 6,
                 "totalBytes": total_bytes,
                 "errorCount": error_count,
                 "elapsedMs": elapsed_ms,
@@ -711,6 +942,9 @@ impl SystemScanner {
             let cb = self.on_complete.lock().ok().and_then(|g| g.clone());
             if let Some(f) = cb {
                 f();
+            }
+            if let Ok(c) = self.db.open_writer() {
+                let _ = c.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
             }
         }
     }
@@ -803,6 +1037,11 @@ impl SystemScanner {
         ) {
             Ok(outcome) => {
                 if let Err(err) = self.db.with_conn(|c| {
+                    c.execute(
+                        "UPDATE sys_scans SET summary_json = NULL
+                         WHERE id = (SELECT scan_id FROM sys_files WHERE id = ?)",
+                        params![file_id],
+                    )?;
                     c.execute("DELETE FROM sys_files WHERE id = ?", params![file_id])
                 }) {
                     tracing::warn!(error = %err, file_id = file_id, "failed to remove trashed file row from scan index");
@@ -849,21 +1088,85 @@ impl SystemScanner {
         let scan_id = scan["id"].as_str().unwrap_or("");
         let root_path = scan["root_path"].as_str().unwrap_or("/");
 
-        let by_category = self
+        let cached_summary: Option<Value> = self
             .db
             .with_conn(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT category, COUNT(*), COALESCE(SUM(allocated_bytes), 0)
-                     FROM sys_files WHERE scan_id = ? GROUP BY category ORDER BY 3 DESC",
-                )?;
-                let rows = stmt
-                    .query_map(params![scan_id], |r| {
-                        Ok(json!({ "category": r.get::<_, String>(0)?, "count": r.get::<_, i64>(1)?, "bytes": r.get::<_, i64>(2)? }))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows)
+                conn.query_row(
+                    "SELECT summary_json FROM sys_scans WHERE id = ?",
+                    params![scan_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
             })
-            .unwrap_or_default();
+            .ok()
+            .flatten()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+
+        let (by_category, buckets) = if let Some(sum) = cached_summary.filter(|v| {
+            v.get("byCategory").and_then(Value::as_array).is_some()
+                && v.get("sizeBuckets").and_then(Value::as_array).is_some()
+        }) {
+            (sum["byCategory"].clone(), sum["sizeBuckets"].clone())
+        } else {
+            // Single-pass fallback computes both category totals and size buckets in one table scan.
+            self.db
+                .with_conn(|conn| {
+                    let mut stmt = conn.prepare(
+                        "SELECT category,
+                                COUNT(*),
+                                COALESCE(SUM(allocated_bytes), 0),
+                                COALESCE(SUM(CASE WHEN size_bytes >= 1073741824 THEN 1 ELSE 0 END), 0),
+                                COALESCE(SUM(CASE WHEN size_bytes >= 1073741824 THEN allocated_bytes ELSE 0 END), 0),
+                                COALESCE(SUM(CASE WHEN size_bytes >= 104857600 AND size_bytes < 1073741824 THEN 1 ELSE 0 END), 0),
+                                COALESCE(SUM(CASE WHEN size_bytes >= 104857600 AND size_bytes < 1073741824 THEN allocated_bytes ELSE 0 END), 0),
+                                COALESCE(SUM(CASE WHEN size_bytes >= 10485760 AND size_bytes < 104857600 THEN 1 ELSE 0 END), 0),
+                                COALESCE(SUM(CASE WHEN size_bytes >= 10485760 AND size_bytes < 104857600 THEN allocated_bytes ELSE 0 END), 0),
+                                COALESCE(SUM(CASE WHEN size_bytes < 10485760 THEN 1 ELSE 0 END), 0),
+                                COALESCE(SUM(CASE WHEN size_bytes < 10485760 THEN allocated_bytes ELSE 0 END), 0)
+                         FROM sys_files WHERE scan_id = ? GROUP BY category",
+                    )?;
+                    let mut cats: Vec<(String, i64, i64)> = Vec::new();
+                    let mut b = [(0i64, 0i64); 4];
+                    let rows = stmt.query_map(params![scan_id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, i64>(5)?,
+                            r.get::<_, i64>(6)?,
+                            r.get::<_, i64>(7)?,
+                            r.get::<_, i64>(8)?,
+                            r.get::<_, i64>(9)?,
+                            r.get::<_, i64>(10)?,
+                        ))
+                    })?;
+                    for row in rows {
+                        let (cat, cnt, bytes, c0, b0, c1, b1, c2, b2, c3, b3) = row?;
+                        cats.push((cat, cnt, bytes));
+                        b[0].0 += c0; b[0].1 += b0;
+                        b[1].0 += c1; b[1].1 += b1;
+                        b[2].0 += c2; b[2].1 += b2;
+                        b[3].0 += c3; b[3].1 += b3;
+                    }
+                    cats.sort_by(|a, b| b.2.cmp(&a.2));
+                    let cats_json = Value::Array(
+                        cats.into_iter()
+                            .map(|(cat, count, bytes)| json!({ "category": cat, "count": count, "bytes": bytes }))
+                            .collect(),
+                    );
+                    let buckets_json = json!([
+                        { "label": "> 1 GB", "count": b[0].0, "bytes": b[0].1, "color": "#ef4444" },
+                        { "label": "100 MB – 1 GB", "count": b[1].0, "bytes": b[1].1, "color": "#f59e0b" },
+                        { "label": "10 – 100 MB", "count": b[2].0, "bytes": b[2].1, "color": "#4f46e5" },
+                        { "label": "< 10 MB", "count": b[3].0, "bytes": b[3].1, "color": "#10b981" },
+                    ]);
+                    Ok((cats_json, buckets_json))
+                })
+                .unwrap_or_else(|_| (json!([]), json!([])))
+        };
 
         let top_files = self
             .db
@@ -913,33 +1216,6 @@ impl SystemScanner {
                 Ok(rows)
             })
             .unwrap_or_default();
-
-        let buckets = self
-            .db
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT
-                       COALESCE(SUM(CASE WHEN size_bytes >= 1073741824 THEN 1 ELSE 0 END), 0),
-                       COALESCE(SUM(CASE WHEN size_bytes >= 1073741824 THEN allocated_bytes ELSE 0 END), 0),
-                       COALESCE(SUM(CASE WHEN size_bytes >= 104857600 AND size_bytes < 1073741824 THEN 1 ELSE 0 END), 0),
-                       COALESCE(SUM(CASE WHEN size_bytes >= 104857600 AND size_bytes < 1073741824 THEN allocated_bytes ELSE 0 END), 0),
-                       COALESCE(SUM(CASE WHEN size_bytes >= 10485760 AND size_bytes < 104857600 THEN 1 ELSE 0 END), 0),
-                       COALESCE(SUM(CASE WHEN size_bytes >= 10485760 AND size_bytes < 104857600 THEN allocated_bytes ELSE 0 END), 0),
-                       COALESCE(SUM(CASE WHEN size_bytes < 10485760 THEN 1 ELSE 0 END), 0),
-                       COALESCE(SUM(CASE WHEN size_bytes < 10485760 THEN allocated_bytes ELSE 0 END), 0)
-                     FROM sys_files WHERE scan_id = ?",
-                    params![scan_id],
-                    |r| {
-                        Ok(json!([
-                            { "label": "> 1 GB", "count": r.get::<_, i64>(0)?, "bytes": r.get::<_, i64>(1)?, "color": "#ef4444" },
-                            { "label": "100 MB – 1 GB", "count": r.get::<_, i64>(2)?, "bytes": r.get::<_, i64>(3)?, "color": "#f59e0b" },
-                            { "label": "10 – 100 MB", "count": r.get::<_, i64>(4)?, "bytes": r.get::<_, i64>(5)?, "color": "#4f46e5" },
-                            { "label": "< 10 MB", "count": r.get::<_, i64>(6)?, "bytes": r.get::<_, i64>(7)?, "color": "#10b981" },
-                        ]))
-                    },
-                )
-            })
-            .unwrap_or_else(|_| json!([]));
 
         let (dup_groups, dup_bytes) = self
             .db
@@ -1620,6 +1896,147 @@ mod tests {
         assert_eq!(
             nonzero_alloc_big, 1,
             "hard link allocated space must be counted once"
+        );
+    }
+
+    #[test]
+    fn staging_swap_replaces_old_scan_without_duplicate_indexes_or_leftover_staging() {
+        let (home, data, scanner) = make_scanner();
+        let root = home.path().join("swap_root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.txt"), vec![1u8; 4096]).unwrap();
+        let root_dev = fs::symlink_metadata(&root).unwrap().dev();
+
+        scanner.run_scan_parallel(
+            "scan-1".to_string(),
+            root.clone(),
+            root_dev,
+            false,
+            HashSet::new(),
+        );
+        fs::write(root.join("b.rs"), vec![2u8; 8192]).unwrap();
+        scanner.run_scan_parallel(
+            "scan-2".to_string(),
+            root.clone(),
+            root_dev,
+            false,
+            HashSet::new(),
+        );
+        // Third scan exercises alternating `_a`/`_b` index swap back again.
+        scanner.run_scan_parallel("scan-3".to_string(), root, root_dev, false, HashSet::new());
+
+        let (scan_count, latest_id): (i64, String) = scanner
+            .db
+            .with_conn(|c| {
+                let cnt: i64 = c.query_row("SELECT COUNT(*) FROM sys_scans", [], |r| r.get(0))?;
+                let id: String =
+                    c.query_row("SELECT id FROM sys_scans LIMIT 1", [], |r| r.get(0))?;
+                Ok((cnt, id))
+            })
+            .unwrap();
+        assert_eq!(scan_count, 1);
+        assert_eq!(latest_id, "scan-3");
+
+        let staging_left: i64 = scanner
+            .db
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name LIKE '%_staging'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(staging_left, 0, "staging tables must be cleaned up");
+
+        // Reopening Database must not add duplicate indexes on top of `_a`/`_b` sets.
+        let reopened = Database::open(&data.path().join("scan.db")).unwrap();
+        let file_idx_count: usize = reopened
+            .with_conn(|c| {
+                let mut stmt = c.prepare("PRAGMA index_list(sys_files)")?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows.len())
+            })
+            .unwrap();
+        let dir_idx_count: usize = reopened
+            .with_conn(|c| {
+                let mut stmt = c.prepare("PRAGMA index_list(sys_dirs)")?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .filter_map(Result::ok)
+                    .filter(|n| !n.starts_with("sqlite_autoindex_"))
+                    .count();
+                Ok(rows)
+            })
+            .unwrap();
+        assert_eq!(file_idx_count, 4, "sys_files must keep exactly 4 indexes");
+        assert_eq!(
+            dir_idx_count, 2,
+            "sys_dirs must keep exactly 2 secondary indexes"
+        );
+    }
+
+    #[test]
+    fn cancelled_scan_preserves_previous_completed_scan() {
+        let (home, _data, scanner) = make_scanner();
+        let root = home.path().join("cancel_root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("keep.log"), vec![0u8; 4096]).unwrap();
+        let root_dev = fs::symlink_metadata(&root).unwrap().dev();
+
+        scanner.run_scan_parallel(
+            "good-scan".to_string(),
+            root.clone(),
+            root_dev,
+            false,
+            HashSet::new(),
+        );
+
+        scanner.cancel();
+        scanner.run_scan_parallel(
+            "cancelled-scan".to_string(),
+            root,
+            root_dev,
+            false,
+            HashSet::new(),
+        );
+
+        let latest = scanner.latest_completed_scan().unwrap();
+        assert_eq!(latest["id"].as_str(), Some("good-scan"));
+        assert_eq!(latest["files_scanned"].as_i64(), Some(1));
+    }
+
+    #[test]
+    fn cached_summary_matches_single_pass_fallback() {
+        let (home, _data, scanner) = make_scanner();
+        let root = home.path().join("summary_root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("notes.md"), vec![0u8; 4096]).unwrap();
+        fs::write(root.join("main.rs"), vec![0u8; 8192]).unwrap();
+        let root_dev = fs::symlink_metadata(&root).unwrap().dev();
+
+        scanner.run_scan_parallel(
+            "sum-scan".to_string(),
+            root,
+            root_dev,
+            false,
+            HashSet::new(),
+        );
+        let cached = scanner.overview();
+
+        scanner
+            .db
+            .with_conn(|c| c.execute("UPDATE sys_scans SET summary_json = NULL", []))
+            .unwrap();
+        let fallback = scanner.overview();
+
+        assert_eq!(cached["byCategory"], fallback["byCategory"]);
+        assert_eq!(cached["sizeBuckets"], fallback["sizeBuckets"]);
+        assert!(
+            cached["byCategory"].as_array().unwrap().len() == 2,
+            "expected document and code categories"
         );
     }
 }
