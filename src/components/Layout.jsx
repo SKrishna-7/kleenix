@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import {
   LayoutDashboard, Activity, Bell,
   ScrollText, Settings, Brain, FolderGit2, Search,
-  Sun, Moon, Menu, X, Cpu, HardDrive, MemoryStick, Sparkles, LogOut,
+  Sun, Moon, Menu, X, Cpu, HardDrive, MemoryStick, Sparkles,
   ArrowUpCircle, Download,
 } from 'lucide-react';
 import { Badge, Button } from './UI.jsx';
@@ -22,7 +22,7 @@ const NAV_GROUPS = [
   {
     label: 'Operations',
     items: [
-      { id: 'alerts', label: 'Local Alerts', icon: Bell, adminOrBadge: 'alerts' },
+      { id: 'alerts', label: 'Local Alerts', icon: Bell },
       { id: 'audit', label: 'Deletion Log', icon: ScrollText },
     ],
   },
@@ -37,7 +37,6 @@ const NAV_GROUPS = [
 export default function Layout({
   activeTab,
   onSelectTab,
-  user,
   workspaceName,
   telemetry,
   connected,
@@ -96,7 +95,7 @@ export default function Layout({
       {/* Nav */}
       <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
         {NAV_GROUPS.map((group) => {
-          const items = group.items.filter((it) => !it.adminOnly || user?.role === 'admin');
+          const items = group.items;
           if (items.length === 0) return null;
           return (
             <div key={group.label}>

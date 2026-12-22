@@ -10,13 +10,12 @@ import { Card, SectionHeader, Badge, ProgressBar, Button, Modal } from '../compo
 import BoostPanel from '../components/BoostPanel.jsx';
 import { apiFetch, formatBytes, formatRate, formatUptime } from '../lib/api.js';
 
-export default function TelemetryPage({ telemetry, history, connected, user, toast }) {
+export default function TelemetryPage({ telemetry, history, connected, toast }) {
   const [procSort, setProcSort] = useState('mem');
   const [procFilter, setProcFilter] = useState('');
   const [targetProc, setTargetProc] = useState(null); // { pid, command, user, memPercent, cpuPercent, rssBytes, memoryMB, source }
   const [killing, setKilling] = useState(false);
 
-  const isAdmin = user?.role === 'admin';
   const ram = telemetry?.ram || {};
   const cpu = telemetry?.cpu || {};
   const gpuState = telemetry?.gpu || { available: false, gpus: [], processes: [] };
@@ -77,7 +76,7 @@ export default function TelemetryPage({ telemetry, history, connected, user, toa
       />
 
       {/* One-Click RAM & VRAM Boost Mode */}
-      <BoostPanel isAdmin={isAdmin} toast={toast} />
+      <BoostPanel toast={toast} />
 
       {/* Host Summary Strip */}
       {telemetry?.system && (
@@ -193,8 +192,7 @@ export default function TelemetryPage({ telemetry, history, connected, user, toa
                               <span className="font-mono-num text-violet-600 dark:text-violet-300 font-semibold shrink-0">
                                 {p.memoryMB} MiB
                               </span>
-                              {isAdmin && (
-                                <button
+                              <button
                                   onClick={() =>
                                     setTargetProc({
                                       pid: p.pid,
@@ -208,7 +206,6 @@ export default function TelemetryPage({ telemetry, history, connected, user, toa
                                 >
                                   <Square className="w-2.5 h-2.5 fill-current" /> End
                                 </button>
-                              )}
                             </div>
                           ))}
                         </div>
@@ -380,7 +377,7 @@ export default function TelemetryPage({ telemetry, history, connected, user, toa
                 <th className="px-4 py-2.5 font-medium">RAM (RSS)</th>
                 <th className="px-4 py-2.5 font-medium text-right">%MEM</th>
                 <th className="px-4 py-2.5 font-medium text-right">%CPU</th>
-                {isAdmin && <th className="px-4 py-2.5 font-medium text-right">Action</th>}
+                <th className="px-4 py-2.5 font-medium text-right">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border)]">
@@ -392,8 +389,7 @@ export default function TelemetryPage({ telemetry, history, connected, user, toa
                   <td className="px-4 py-2.5 font-mono-num text-[var(--text-secondary)]">{formatBytes(p.rssBytes)}</td>
                   <td className="px-4 py-2.5 font-mono-num text-right text-indigo-600 dark:text-indigo-400 font-semibold">{p.memPercent}%</td>
                   <td className="px-4 py-2.5 font-mono-num text-right text-[var(--text-secondary)]">{p.cpuPercent}%</td>
-                  {isAdmin && (
-                    <td className="px-4 py-2.5 text-right">
+                  <td className="px-4 py-2.5 text-right">
                       {p.protected ? (
                         <Badge tone="neutral"><Shield className="w-3 h-3" /> Protected</Badge>
                       ) : (
@@ -405,7 +401,6 @@ export default function TelemetryPage({ telemetry, history, connected, user, toa
                         </button>
                       )}
                     </td>
-                  )}
                 </tr>
               ))}
             </tbody>

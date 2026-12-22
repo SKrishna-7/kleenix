@@ -22,20 +22,20 @@ const COMMANDS = [
 
 export default function CommandPalette({ open, onClose, onNavigate, onToggleTheme, toast }) {
   const [query, setQuery] = useState('');
-  const [remote, setRemote] = useState({ files: [], vaultFiles: [], processes: [] });
+  const [remote, setRemote] = useState({ files: [], processes: [] });
   const inputRef = useRef(null);
 
   useEffect(() => {
     if (open) {
       setQuery('');
-      setRemote({ files: [], vaultFiles: [], processes: [] });
+      setRemote({ files: [], processes: [] });
       setTimeout(() => inputRef.current?.focus(), 20);
     }
   }, [open]);
 
   useEffect(() => {
     if (!open || query.trim().length < 2) {
-      setRemote({ files: [], vaultFiles: [], processes: [] });
+      setRemote({ files: [], processes: [] });
       return;
     }
     const timer = setTimeout(() => {

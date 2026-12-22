@@ -14,12 +14,6 @@ import GraveyardPage from './pages/GraveyardPage.jsx';
 import CommandPalette from './components/CommandPalette.jsx';
 import { apiFetch } from './lib/api.js';
 
-const LOCAL_USER = {
-  id: 'local-owner',
-  name: 'Local User',
-  role: 'admin',
-};
-
 export default function App() {
   const [workspaceName, setWorkspaceName] = useState('My Linux PC');
   const [activeTab, setActiveTab] = useState('overview');
@@ -127,19 +121,19 @@ export default function App() {
       );
       break;
     case 'system':
-      page = <SystemExplorerPage user={LOCAL_USER} telemetry={telemetry} toast={toast} />;
+      page = <SystemExplorerPage telemetry={telemetry} toast={toast} />;
       break;
     case 'cleaner':
-      page = <CleanerPage user={LOCAL_USER} telemetry={telemetry} toast={toast} />;
+      page = <CleanerPage telemetry={telemetry} toast={toast} />;
       break;
     case 'models':
-      page = <ModelsPage user={LOCAL_USER} onNavigate={setActiveTab} toast={toast} />;
+      page = <ModelsPage onNavigate={setActiveTab} toast={toast} />;
       break;
     case 'graveyard':
-      page = <GraveyardPage user={LOCAL_USER} toast={toast} />;
+      page = <GraveyardPage toast={toast} />;
       break;
     case 'telemetry':
-      page = <TelemetryPage telemetry={telemetry} history={history} connected={connected} user={LOCAL_USER} toast={toast} />;
+      page = <TelemetryPage telemetry={telemetry} history={history} connected={connected} toast={toast} />;
       break;
     case 'alerts':
       page = <AlertsPage toast={toast} />;
@@ -150,7 +144,7 @@ export default function App() {
     case 'settings':
       page = (
         <SettingsPage
-          user={LOCAL_USER}
+         
           theme={theme}
           onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
           onSaved={(s) => {
@@ -174,7 +168,7 @@ export default function App() {
       <Layout
         activeTab={activeTab}
         onSelectTab={setActiveTab}
-        user={LOCAL_USER}
+       
         workspaceName={workspaceName}
         telemetry={telemetry}
         connected={connected}

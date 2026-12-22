@@ -24,12 +24,12 @@ export default function OverviewPage({ dashboard, telemetry, history, onNavigate
   const gpu = telemetry?.gpu?.gpus?.[0];
   const cpu = telemetry?.cpu;
   const rootDisk = telemetry?.storage?.root;
-  const vault = telemetry?.storage?.vault || dashboard?.storage;
+  const storageSummary = dashboard?.storage;
   const alerts = dashboard?.activeAlerts || [];
   const recentFiles = dashboard?.recentFiles || [];
   const recentLogs = dashboard?.recentLogs || [];
 
-  const totalCatBytes = Math.max(1, (vault?.byCategory || []).reduce((a, c) => a + c.bytes, 0));
+  const totalCatBytes = Math.max(1, (storageSummary?.byCategory || []).reduce((a, c) => a + c.bytes, 0));
 
   return (
     <div className="space-y-6">
@@ -384,11 +384,11 @@ export default function OverviewPage({ dashboard, telemetry, history, onNavigate
                     {l.action.replace('.', ' • ')}
                   </div>
                   <div className="text-[11px] text-[var(--text-muted)] truncate">
-                    {l.actorEmail}{l.resourceName ? ` — ${l.resourceName}` : ''}
+                    {l.path || l.mode || l.result}
                   </div>
                 </div>
                 <span className="text-[10px] text-[var(--text-muted)] shrink-0 font-mono-num">
-                  {formatRelativeTime(l.createdAt)}
+                  {formatRelativeTime(l.created_at || l.createdAt)}
                 </span>
               </div>
             ))}

@@ -5,7 +5,7 @@ import {
 import { Card, SectionHeader, Button, Badge, EmptyState, Modal } from '../components/UI.jsx';
 import { apiFetch, formatBytes } from '../lib/api.js';
 
-export default function GraveyardPage({ user, toast }) {
+export default function GraveyardPage({ toast }) {
   const [scan, setScan] = useState(null);
   const [scanning, setScanning] = useState(false);
   const [cleaning, setCleaning] = useState(false);
@@ -16,7 +16,6 @@ export default function GraveyardPage({ user, toast }) {
   const [previewing, setPreviewing] = useState(false);
   const [lastResult, setLastResult] = useState(null);
 
-  const isAdmin = user?.role === 'admin';
 
   useEffect(() => {
     apiFetch('/api/innovations/graveyard/last')
@@ -132,9 +131,7 @@ export default function GraveyardPage({ user, toast }) {
       <SectionHeader
         title="Project Graveyard Cleaner"
         subtitle="Finds dormant coding projects with bloated node_modules, .venv, target, dist, and __pycache__ — source code & .git are never touched."
-        actions={
-          isAdmin && (
-            <Button
+        actions={<Button
               variant={scan ? 'secondary' : 'primary'}
               icon={RefreshCw}
               disabled={scanning || cleaning}
@@ -142,9 +139,7 @@ export default function GraveyardPage({ user, toast }) {
               className={scanning ? '[&>svg]:animate-spin' : ''}
             >
               {scanning ? 'Scanning Projects...' : scan ? 'Rescan Projects' : 'Scan Dev Projects'}
-            </Button>
-          )
-        }
+            </Button>}
       />
 
       {lastResult && (
@@ -192,8 +187,7 @@ export default function GraveyardPage({ user, toast }) {
               </div>
             </div>
 
-            {isAdmin && (
-              <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-2 shrink-0">
                 <Badge tone="success"><ShieldCheck className="w-3 h-3" /> Source &amp; .git Safe</Badge>
                 <Button
                   variant="danger"
@@ -205,7 +199,6 @@ export default function GraveyardPage({ user, toast }) {
                   {previewing ? 'Previewing...' : `Preview & Clean (${formatBytes(selectedBytes)})`}
                 </Button>
               </div>
-            )}
           </div>
         </Card>
       )}
@@ -216,7 +209,7 @@ export default function GraveyardPage({ user, toast }) {
             icon={FolderGit2}
             title="Reclaim gigabytes from old coding projects"
             description="Kleenix detects inactive projects and strips only rebuildable dependencies (node_modules, .venv, target, build, dist, __pycache__) so you keep 100% of your code."
-            action={isAdmin && <Button variant="primary" size="lg" icon={Code2} onClick={runScan}>Scan Dev Projects</Button>}
+            action={<Button variant="primary" size="lg" icon={Code2} onClick={runScan}>Scan Dev Projects</Button>}
           />
         </Card>
       ) : scanning ? (
@@ -234,14 +227,12 @@ export default function GraveyardPage({ user, toast }) {
               <Card key={p.path} padding="p-0" className="overflow-hidden">
                 <div className="px-4 py-3 flex items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--surface-muted)]/35">
                   <div className="flex items-center gap-3 min-w-0">
-                    {isAdmin && (
-                      <input
+                    <input
                         type="checkbox"
                         checked={allChecked}
                         onChange={() => toggleProject(p)}
                         className="w-4 h-4 accent-[var(--primary)] cursor-pointer shrink-0"
                       />
-                    )}
                     <FolderGit2 className="w-4 h-4 text-[var(--primary)] shrink-0" />
                     <div className="min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
@@ -262,14 +253,12 @@ export default function GraveyardPage({ user, toast }) {
                   {p.artifacts.map((a) => (
                     <label key={a.id} className="px-4 py-2 pl-11 flex items-center justify-between gap-3 text-xs cursor-pointer hover:bg-[var(--surface-hover)]">
                       <span className="flex items-center gap-2.5 min-w-0">
-                        {isAdmin && (
-                          <input
+                        <input
                             type="checkbox"
                             checked={selected.has(a.id)}
                             onChange={() => toggleArtifact(a.id)}
                             className="w-3.5 h-3.5 accent-[var(--primary)]"
                           />
-                        )}
                         <code className="font-mono-num font-semibold text-[var(--text)]">{a.name}/</code>
                         <span className="text-[10px] text-[var(--text-muted)] font-mono-num">
                           ({a.fileCount.toLocaleString()} files)

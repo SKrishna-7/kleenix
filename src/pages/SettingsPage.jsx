@@ -3,17 +3,14 @@ import { Save, HardDrive, RefreshCw, Download, CheckCircle2, ArrowUpCircle } fro
 import { Card, SectionHeader, Button, Toggle, Badge } from '../components/UI.jsx';
 import { apiFetch } from '../lib/api.js';
 
-export default function SettingsPage({ user, theme, onToggleTheme, onSaved, updateInfo, onUpdateInfo, toast }) {
+export default function SettingsPage({ theme, onToggleTheme, onSaved, updateInfo, onUpdateInfo, toast }) {
   const [form, setForm] = useState({
-    workspaceName: 'Kleenix Linux Node',
-    encryptionDefault: true,
-    trashRetentionDays: 30,
+    workspaceName: 'My Linux PC',
     telemetryIntervalMs: 3000,
     storagePath: '',
-    version: '1.0.0',
+    version: '2.0.0',
   });
   const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const isAdmin = user?.role === 'admin';
 
   useEffect(() => {
     apiFetch('/api/settings')
@@ -60,7 +57,7 @@ export default function SettingsPage({ user, theme, onToggleTheme, onSaved, upda
     <div className="space-y-6 max-w-3xl">
       <SectionHeader
         title="Settings"
-        subtitle="Configure workspace identity, encryption defaults, telemetry polling, updates, and theme."
+        subtitle="Configure workspace name, telemetry polling, updates, and theme."
       />
 
       <Card>
@@ -69,7 +66,7 @@ export default function SettingsPage({ user, theme, onToggleTheme, onSaved, upda
           checked={theme === 'dark'}
           onChange={onToggleTheme}
           label="Dark Mode"
-          description="Switch between clean light SaaS theme and high-contrast dark console."
+          description="Switch between clean light theme and high-contrast dark console."
         />
       </Card>
 
@@ -124,38 +121,36 @@ export default function SettingsPage({ user, theme, onToggleTheme, onSaved, upda
         </div>
       </Card>
 
-      {isAdmin && (
-        <Card>
-          <form onSubmit={saveSettings} className="space-y-4">
-            <h2 className="text-sm font-semibold text-[var(--text)]">Node &amp; Storage Configuration</h2>
-            <div>
-              <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">Workspace / Node Name</label>
-              <input
-                value={form.workspaceName}
-                onChange={(e) => setForm({ ...form, workspaceName: e.target.value })}
-                className="input-surface w-full px-3 py-2 rounded-lg text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">Telemetry Poll Interval</label>
-              <select
-                value={form.telemetryIntervalMs}
-                onChange={(e) => setForm({ ...form, telemetryIntervalMs: Number(e.target.value) })}
-                className="input-surface w-full px-3 py-2 rounded-lg text-sm"
-              >
-                <option value={1000}>1000ms (Ultra live)</option>
-                <option value={2000}>2000ms (Responsive)</option>
-                <option value={3000}>3000ms (Balanced)</option>
-                <option value={5000}>5000ms (Low overhead)</option>
-              </select>
-            </div>
-            <div className="text-xs text-[var(--text-muted)] flex items-center gap-2 font-mono-num">
-              <HardDrive className="w-3.5 h-3.5" /> Kleenix v{form.version}
-            </div>
-            <Button type="submit" variant="primary" icon={Save}>Save Settings</Button>
-          </form>
-        </Card>
-      )}
+      <Card>
+        <form onSubmit={saveSettings} className="space-y-4">
+          <h2 className="text-sm font-semibold text-[var(--text)]">System &amp; Telemetry Configuration</h2>
+          <div>
+            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">Workspace / PC Name</label>
+            <input
+              value={form.workspaceName}
+              onChange={(e) => setForm({ ...form, workspaceName: e.target.value })}
+              className="input-surface w-full px-3 py-2 rounded-lg text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">Telemetry Poll Interval</label>
+            <select
+              value={form.telemetryIntervalMs}
+              onChange={(e) => setForm({ ...form, telemetryIntervalMs: Number(e.target.value) })}
+              className="input-surface w-full px-3 py-2 rounded-lg text-sm"
+            >
+              <option value={2000}>2000ms (Responsive)</option>
+              <option value={3000}>3000ms (Balanced)</option>
+              <option value={5000}>5000ms (Low overhead)</option>
+              <option value={10000}>10000ms (Battery saver)</option>
+            </select>
+          </div>
+          <div className="text-xs text-[var(--text-muted)] flex items-center gap-2 font-mono-num">
+            <HardDrive className="w-3.5 h-3.5" /> Kleenix v{form.version}
+          </div>
+          <Button type="submit" variant="primary" icon={Save}>Save Settings</Button>
+        </form>
+      </Card>
     </div>
   );
 }

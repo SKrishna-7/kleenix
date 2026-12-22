@@ -6,12 +6,11 @@ import {
 import { Card, SectionHeader, Button, Badge, ProgressBar, EmptyState } from '../components/UI.jsx';
 import { apiFetch, formatBytes, formatDateTime, copyToClipboard } from '../lib/api.js';
 
-export default function ModelsPage({ user, onNavigate, toast }) {
+export default function ModelsPage({ onNavigate, toast }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState('all'); // all | fits | offload | too_large | dup
   const [search, setSearch] = useState('');
-  const isAdmin = user?.role === 'admin';
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -234,7 +233,7 @@ export default function ModelsPage({ user, onNavigate, toast }) {
                     >
                       Copy
                     </Button>
-                    {isAdmin && !m.protected && (
+                    {!m.protected && (
                       <Button size="sm" variant="danger" icon={Trash2} onClick={() => deleteModel(m)} />
                     )}
                   </div>

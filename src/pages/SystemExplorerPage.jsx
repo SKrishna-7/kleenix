@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import {
   HardDrive, Folder, FolderOpen, File, Search, Radar, Square, ChevronRight,
-  Download, Trash2, Shield, ArrowUpRight, Copy, UploadCloud, Eye, X, Home,
+  Trash2, Shield, ArrowUpRight, Copy, Eye, X, Home,
   FileText, Image as ImageIcon, Code2, Archive, Film, Music, Database, Brain,
   ScrollText, ChevronLeft, Layers, Sparkles, Lock, Clock,
 } from 'lucide-react';
@@ -29,7 +29,7 @@ function getCatMeta(cat) {
   return CAT_META[cat] || CAT_META.other;
 }
 
-export default function SystemExplorerPage({ user, telemetry, toast }) {
+export default function SystemExplorerPage({ telemetry, toast }) {
   const [subTab, setSubTab] = useState('analyzer'); // analyzer | browse | files | duplicates
   const [scanStatus, setScanStatus] = useState(null);
   const [overview, setOverview] = useState(null);
@@ -59,8 +59,6 @@ export default function SystemExplorerPage({ user, telemetry, toast }) {
   // Preview drawer
   const [preview, setPreview] = useState(null); // { file, textContent }
   const pollRef = useRef(null);
-  const isAdmin = user?.role === 'admin';
-  const canWrite = user?.role === 'admin' || user?.role === 'editor';
 
   const loadOverview = useCallback(async () => {
     try {
@@ -263,9 +261,9 @@ export default function SystemExplorerPage({ user, telemetry, toast }) {
     <div className="space-y-5">
       <SectionHeader
         title="System Storage & All Files"
-        subtitle="Scan your entire Linux machine to visualize folder sizes, search every file, preview media/code, and find duplicates."
+        subtitle="Scan your entire Linux machine to visualize folder sizes, search every file, inspect metadata, and find duplicates."
         actions={
-          isAdmin && !isRunning ? (
+          !isRunning ? (
             <>
               <Button variant="secondary" icon={Home} onClick={() => startScan(homeDir)}>
                 Scan Home (~)
@@ -293,11 +291,9 @@ export default function SystemExplorerPage({ user, telemetry, toast }) {
               placeholder="/ or /home/user"
               className="input-surface flex-1 px-3 py-1.5 rounded-lg text-xs font-mono-num"
             />
-            {isAdmin && (
-              <Button size="sm" variant="secondary" disabled={isRunning} onClick={() => startScan(customPath)}>
+            <Button size="sm" variant="secondary" disabled={isRunning} onClick={() => startScan(customPath)}>
                 Scan
               </Button>
-            )}
           </div>
           <div className="flex items-center gap-4 shrink-0">
             <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
@@ -416,11 +412,9 @@ export default function SystemExplorerPage({ user, telemetry, toast }) {
                     <Button variant="secondary" icon={FolderOpen} onClick={() => setSubTab('browse')}>
                       Browse Live Files Now
                     </Button>
-                    {isAdmin && (
-                      <Button variant="primary" icon={Radar} onClick={() => startScan('/')}>
+                    <Button variant="primary" icon={Radar} onClick={() => startScan('/')}>
                         Scan Entire System (/)
                       </Button>
-                    )}
                   </div>
                 }
               />
@@ -716,7 +710,7 @@ export default function SystemExplorerPage({ user, telemetry, toast }) {
                                 <button onClick={() => openPreview(f)} className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--primary)] hover:bg-[var(--surface-muted)] cursor-pointer" title="Details">
                                   <Eye className="w-3.5 h-3.5" />
                                 </button>
-                                {isAdmin && !f.protected && f.id && (
+                                {!f.protected && f.id && (
                                   <button onClick={() => deleteSystemFile(f)} className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-red-500 hover:bg-[var(--danger-soft)] cursor-pointer" title="Move to Trash">
                                     <Trash2 className="w-3.5 h-3.5" />
                                   </button>
@@ -743,7 +737,7 @@ export default function SystemExplorerPage({ user, telemetry, toast }) {
                 icon={Search}
                 title="Scan required for global file search"
                 description="Run a system scan above to index all files so you can search across the entire Linux disk instantly."
-                action={isAdmin && <Button variant="primary" icon={Radar} onClick={() => startScan('/')}>Scan Entire System (/)</Button>}
+                action={<Button variant="primary" icon={Radar} onClick={() => startScan('/')}>Scan Entire System (/)</Button>}
               />
             </Card>
           ) : (
@@ -842,7 +836,7 @@ export default function SystemExplorerPage({ user, telemetry, toast }) {
                             <td className="px-4 py-2.5 text-[var(--text-muted)] hidden sm:table-cell">{formatDateTime(f.mtimeMs)}</td>
                             <td className="px-4 py-2.5 text-right" onClick={(e) => e.stopPropagation()}>
                               <div className="inline-flex items-center gap-1">
-                                {isAdmin && !f.protected && f.id && (
+                                {!f.protected && f.id && (
                                   <button onClick={() => deleteSystemFile(f)} className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-red-500 cursor-pointer" title="Move to Trash">
                                     <Trash2 className="w-3.5 h-3.5" />
                                   </button>
@@ -890,11 +884,9 @@ export default function SystemExplorerPage({ user, telemetry, toast }) {
                   Finds byte-identical files (≥ 1 MB) across your scanned Linux disk so you can safely reclaim wasted space.
                 </p>
               </div>
-              {isAdmin && (
-                <Button variant="primary" icon={Layers} disabled={!overview?.hasScan || dupLoading} onClick={runDuplicateScan}>
+              <Button variant="primary" icon={Layers} disabled={!overview?.hasScan || dupLoading} onClick={runDuplicateScan}>
                   {dupLoading ? 'Hashing candidates...' : 'Verify Duplicates (SHA-256)'}
                 </Button>
-              )}
             </div>
           </Card>
 
@@ -924,7 +916,7 @@ export default function SystemExplorerPage({ user, telemetry, toast }) {
                             <div className="font-mono-num text-[var(--text)] truncate">{f.path}</div>
                             <div className="text-[10px] text-[var(--text-muted)]">{formatDateTime(f.mtimeMs)}</div>
                           </div>
-                          {isAdmin && !f.protected ? (
+                          {!f.protected ? (
                             <Button size="sm" variant="danger" icon={Trash2} onClick={() => deleteSystemFile(f)}>
                               Delete Copy
                             </Button>
@@ -944,7 +936,7 @@ export default function SystemExplorerPage({ user, telemetry, toast }) {
 
       {/* ================= TAB 5: STORAGE TIME MACHINE ================= */}
       {subTab === 'timemachine' && (
-        <TimeMachineTab isAdmin={isAdmin} toast={toast} />
+        <TimeMachineTab toast={toast} />
       )}
 
       {/* File Preview Slide-over Drawer */}
@@ -997,7 +989,7 @@ export default function SystemExplorerPage({ user, telemetry, toast }) {
                 </p>
               </div>
 
-              {isAdmin && !preview.file.protected && preview.file.id && (
+              {!preview.file.protected && preview.file.id && (
                 <Button variant="danger" size="sm" icon={Trash2} className="w-full" onClick={() => deleteSystemFile(preview.file)}>
                   Move File to Trash
                 </Button>

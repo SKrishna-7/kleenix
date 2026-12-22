@@ -3,7 +3,7 @@ import { Clock, TrendingUp, TrendingDown, Camera, HardDrive } from 'lucide-react
 import { Card, Button, Badge, EmptyState, ProgressBar } from './UI.jsx';
 import { apiFetch, formatBytes, formatDateTime } from '../lib/api.js';
 
-export default function TimeMachineTab({ isAdmin, toast }) {
+export default function TimeMachineTab({ toast }) {
   const [data, setData] = useState(null);
   const [saving, setSaving] = useState(false);
 
@@ -82,11 +82,9 @@ export default function TimeMachineTab({ isAdmin, toast }) {
                 ~{data.daysUntilFull}d until disk full
               </Badge>
             )}
-            {isAdmin && (
-              <Button variant="primary" size="sm" icon={Camera} disabled={saving} onClick={saveSnapshot}>
-                {saving ? 'Saving...' : 'Save Snapshot'}
-              </Button>
-            )}
+            <Button variant="primary" size="sm" icon={Camera} disabled={saving} onClick={saveSnapshot}>
+              {saving ? 'Saving...' : 'Save Snapshot'}
+            </Button>
           </div>
         </div>
       </Card>

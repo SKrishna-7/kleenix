@@ -1483,7 +1483,7 @@ impl InnovationsService {
     pub fn quick_search(&self, query: &str) -> Value {
         let q = query.trim();
         if q.len() < 2 {
-            return json!({ "files": [], "vaultFiles": [], "processes": [] });
+            return json!({ "files": [], "processes": [] });
         }
         let like = format!("%{q}%");
         let files: Vec<Value> = self
@@ -1534,7 +1534,7 @@ impl InnovationsService {
             })
             .unwrap_or_default();
 
-        json!({ "files": files, "vaultFiles": [], "processes": processes })
+        json!({ "files": files, "processes": processes })
     }
 }
 

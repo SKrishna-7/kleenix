@@ -12,7 +12,7 @@ const SAFETY_META = {
   caution: { label: 'Caution', tone: 'danger', icon: AlertCircle, color: '#ef4444' },
 };
 
-export default function CleanerPage({ user, telemetry, toast }) {
+export default function CleanerPage({ telemetry, toast }) {
   const [scan, setScan] = useState(null);
   const [scanning, setScanning] = useState(false);
   const [cleaning, setCleaning] = useState(false);
@@ -23,7 +23,6 @@ export default function CleanerPage({ user, telemetry, toast }) {
   const [previewing, setPreviewing] = useState(false);
   const [lastResult, setLastResult] = useState(null);
 
-  const isAdmin = user?.role === 'admin';
 
   useEffect(() => {
     apiFetch('/api/cleaner/last')
@@ -172,10 +171,8 @@ export default function CleanerPage({ user, telemetry, toast }) {
     <div className="space-y-5">
       <SectionHeader
         title="Junk Finder & Disk Cleaner"
-        subtitle="Safely discover and clean Linux caches, Trash, browser temp files, Python caches, node_modules, old logs, and stale installers."
-        actions={
-          isAdmin && (
-            <Button
+        subtitle="Safely discover and clean Linux caches, Trash, browser temp files, Python caches, Hugging Face/PyTorch caches, and stale installers."
+        actions={<Button
               variant={scan ? 'secondary' : 'primary'}
               icon={RefreshCw}
               disabled={scanning || cleaning}
@@ -183,9 +180,7 @@ export default function CleanerPage({ user, telemetry, toast }) {
               className={scanning ? '[&>svg]:animate-spin' : ''}
             >
               {scanning ? 'Scanning System...' : scan ? 'Rescan Junk' : 'Scan for Junk'}
-            </Button>
-          )
-        }
+            </Button>}
       />
 
       {/* Post-Clean Celebration Banner */}
@@ -233,8 +228,7 @@ export default function CleanerPage({ user, telemetry, toast }) {
               </div>
             </div>
 
-            {isAdmin && (
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
                 <div className="flex gap-2">
                   <Button size="sm" variant="secondary" onClick={selectSafeOnly}>
                     Select Safe
@@ -254,7 +248,7 @@ export default function CleanerPage({ user, telemetry, toast }) {
                   {previewing ? 'Previewing...' : cleaning ? 'Cleaning...' : `Preview & Clean (${formatBytes(selectedBytes)})`}
                 </Button>
               </div>
-            )}
+            
           </div>
         </Card>
       )}
@@ -265,14 +259,10 @@ export default function CleanerPage({ user, telemetry, toast }) {
           <EmptyState
             icon={Sparkles}
             title="Find junk & reclaim gigabytes safely"
-            description="Kleenix scans Trash, thumbnails, browser caches, pip/npm/Go/Cargo caches, shader caches, __pycache__, node_modules, stale installers, and old logs — protecting all Linux OS files."
-            action={
-              isAdmin && (
-                <Button variant="primary" size="lg" icon={Sparkles} onClick={runScan}>
+            description="Kleenix scans Trash (never preselected), thumbnails, browser caches, pip/npm/Go/Cargo/uv caches, shader caches, __pycache__, and stale installers — protecting all OS files, backups, and credentials."
+            action={<Button variant="primary" size="lg" icon={Sparkles} onClick={runScan}>
                   Scan My System for Junk
-                </Button>
-              )
-            }
+                </Button>}
           />
         </Card>
       ) : scanning ? (
@@ -305,14 +295,12 @@ export default function CleanerPage({ user, telemetry, toast }) {
             return (
               <Card key={cat.id} padding="p-0" className="overflow-hidden">
                 <div className="px-4 py-3.5 flex items-center gap-3 hover:bg-[var(--surface-hover)] transition-colors">
-                  {isAdmin && (
-                    <input
+                  <input
                       type="checkbox"
                       checked={allChecked}
                       onChange={() => toggleCategory(cat)}
                       className="w-4 h-4 accent-[var(--primary)] cursor-pointer shrink-0"
                     />
-                  )}
                   <button
                     onClick={() => toggleExpand(cat.id)}
                     className="flex-1 flex items-center justify-between gap-4 text-left cursor-pointer min-w-0"
@@ -357,14 +345,12 @@ export default function CleanerPage({ user, telemetry, toast }) {
                     {cat.items.map((it) => (
                       <div key={it.id} className="px-4 py-2.5 pl-10 flex items-center justify-between gap-3 text-xs hover:bg-[var(--surface-hover)]">
                         <label className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer">
-                          {isAdmin && (
-                            <input
+                          <input
                               type="checkbox"
                               checked={selected.has(it.id)}
                               onChange={() => toggleItem(it.id)}
                               className="w-3.5 h-3.5 accent-[var(--primary)] shrink-0"
                             />
-                          )}
                           <FolderOpen className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
                           <div className="min-w-0">
                             <div className="font-medium text-[var(--text)] truncate">{it.label}</div>

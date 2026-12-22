@@ -9,7 +9,7 @@ const MODES = [
   { id: 'battery', label: 'Battery Saver', icon: BatteryCharging, desc: 'Targets heavy background apps consuming CPU, GPU & RAM.' },
 ];
 
-export default function BoostPanel({ isAdmin, toast }) {
+export default function BoostPanel({ toast }) {
   const [mode, setMode] = useState('ai');
   const [data, setData] = useState(null);
   const [open, setOpen] = useState(false);
@@ -58,8 +58,6 @@ export default function BoostPanel({ isAdmin, toast }) {
       setRunning(false);
     }
   }
-
-  if (!isAdmin) return null;
 
   const selectedList = (data?.candidates || []).filter((c) => selected.has(c.pid));
   const selRam = selectedList.reduce((a, c) => a + c.rssBytes, 0);

@@ -120,7 +120,7 @@ export async function apiFetch(rawUrl, options = {}) {
       return await invoke('quick_search', { query: q.get('q') || '' });
     }
 
-    // Local alerts (no webhooks)
+    // Local alerts
     if (path === '/api/alerts') return await invoke('alerts_list');
     const ackMatch = path.match(/^\/api\/alerts\/([^/]+)\/ack$/);
     if (ackMatch && method === 'POST') return await invoke('alert_ack', { id: ackMatch[1] });
