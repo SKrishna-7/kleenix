@@ -528,7 +528,7 @@ impl TelemetryService {
     }
 }
 
-pub fn kill_process(pid: i32, expected_start_time: Option<u64>, sig: &str) -> AppResult<Value> {
+pub fn kill_process(pid: i32, expected_start_time: u64, sig: &str) -> AppResult<Value> {
     let (comm, label) = signal_process_safe(pid, expected_start_time, sig)?;
     tracing::info!(pid = pid, command = %comm, signal = label, "process signalled");
     Ok(json!({

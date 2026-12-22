@@ -7,6 +7,8 @@ use std::os::unix::fs::MetadataExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+const MAX_CMD_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
 const PROTECTED_NAMES: &[&str] = &[
     "systemd",
     "init",
@@ -38,9 +40,38 @@ pub struct CmdOutput {
     pub stderr: String,
     pub success: bool,
     pub code: Option<i32>,
+    pub truncated: bool,
 }
 
-/// Runs an external program with explicit argv (never `sh -c`) and a strict deadline timeout.
+fn read_bounded(pipe: Option<impl Read + Send + 'static>, limit: usize) -> (String, bool) {
+    let Some(mut p) = pipe else {
+        return (String::new(), false);
+    };
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match p.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < limit {
+                    let take = n.min(limit - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (String::from_utf8_lossy(&buf).to_string(), truncated)
+}
+
+/// Runs an external program with explicit argv (never `sh -c`), bounded output capture,
+/// and a strict deadline timeout.
 pub fn run_cmd_with_timeout(
     program: &str,
     args: &[&str],
@@ -62,35 +93,24 @@ pub fn run_cmd_with_timeout(
             }
         })?;
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
 
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stdout_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).to_string()
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stderr_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).to_string()
-    });
+    let out_handle = std::thread::spawn(move || read_bounded(stdout_pipe, MAX_CMD_OUTPUT_BYTES));
+    let err_handle = std::thread::spawn(move || read_bounded(stderr_pipe, MAX_CMD_OUTPUT_BYTES));
 
     let start = Instant::now();
     loop {
         match child.try_wait()? {
             Some(status) => {
-                let stdout = out_handle.join().unwrap_or_default();
-                let stderr = err_handle.join().unwrap_or_default();
+                let (stdout, out_trunc) = out_handle.join().unwrap_or_default();
+                let (stderr, err_trunc) = err_handle.join().unwrap_or_default();
                 return Ok(CmdOutput {
                     stdout,
                     stderr,
                     success: status.success(),
                     code: status.code(),
+                    truncated: out_trunc || err_trunc,
                 });
             }
             None => {
@@ -139,10 +159,11 @@ pub fn is_protected_process(pid: i32, comm: &str) -> bool {
     names.contains(comm)
 }
 
-/// Safely signals a user-owned process after checking PID protections and start time.
+/// Safely signals a user-owned process after checking PID protections, UID ownership,
+/// and **required** `expected_start_time` to defeat PID reuse races.
 pub fn signal_process_safe(
     pid: i32,
-    expected_start_time: Option<u64>,
+    expected_start_time: u64,
     signal_name: &str,
 ) -> AppResult<(String, &'static str)> {
     let self_pid = std::process::id() as i32;
@@ -176,13 +197,10 @@ pub fn signal_process_safe(
         });
     }
 
-    // Defend against PID reuse race
-    if let Some(expected) = expected_start_time {
-        let actual =
-            read_process_start_time(pid).ok_or(AppError::ProcessIdentityChanged { pid })?;
-        if actual != expected {
-            return Err(AppError::ProcessIdentityChanged { pid });
-        }
+    // Mandatory start time verification to defeat PID reuse race
+    let actual = read_process_start_time(pid).ok_or(AppError::ProcessIdentityChanged { pid })?;
+    if actual != expected_start_time {
+        return Err(AppError::ProcessIdentityChanged { pid });
     }
 
     let (sig, label) = if signal_name.eq_ignore_ascii_case("KILL")
@@ -205,20 +223,27 @@ mod tests {
 
     #[test]
     fn refuses_protected_pids() {
-        assert!(signal_process_safe(0, None, "TERM").is_err());
-        assert!(signal_process_safe(1, None, "TERM").is_err());
+        assert!(signal_process_safe(0, 1, "TERM").is_err());
+        assert!(signal_process_safe(1, 1, "TERM").is_err());
         let me = std::process::id() as i32;
-        assert!(signal_process_safe(me, None, "TERM").is_err());
+        let my_st = read_process_start_time(me).unwrap_or(1);
+        assert!(signal_process_safe(me, my_st, "TERM").is_err());
     }
 
     #[test]
-    fn detects_pid_start_time_mismatch() {
+    fn detects_pid_start_time_mismatch_and_allows_matching_child() {
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
         let pid = child.id() as i32;
         let st = read_process_start_time(pid).expect("sleep start time");
-        let res = signal_process_safe(pid, Some(st.wrapping_add(999)), "TERM");
-        assert!(matches!(res, Err(AppError::ProcessIdentityChanged { .. })));
-        let _ = child.kill();
+
+        let mismatch = signal_process_safe(pid, st.wrapping_add(999), "TERM");
+        assert!(matches!(
+            mismatch,
+            Err(AppError::ProcessIdentityChanged { .. })
+        ));
+
+        let ok = signal_process_safe(pid, st, "TERM");
+        assert!(ok.is_ok(), "matching start time on own child must succeed");
         let _ = child.wait();
     }
 
@@ -233,5 +258,13 @@ mod tests {
 
         let timed = run_cmd_with_timeout("sleep", &["5"], Duration::from_millis(120));
         assert!(matches!(timed, Err(AppError::CommandTimeout { .. })));
+    }
+
+    #[test]
+    fn bounds_command_output() {
+        let cursor = std::io::Cursor::new(vec![b'x'; 200]);
+        let (out, trunc) = read_bounded(Some(cursor), 64);
+        assert_eq!(out.len(), 64);
+        assert!(trunc);
     }
 }
