@@ -2,6 +2,7 @@ import React from 'react';
 import {
   MemoryStick, Cpu, HardDrive, FolderOpen, Lock, AlertTriangle, ArrowUpRight,
   Activity, FileText, Image as ImageIcon, Code2, Archive, Film, Music, File, Sparkles,
+  RefreshCw,
 } from 'lucide-react';
 import {
   ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip, CartesianGrid,
@@ -19,7 +20,7 @@ const CATEGORY_META = {
   other: { label: 'Other', color: '#64748b', icon: File },
 };
 
-export default function OverviewPage({ dashboard, telemetry, history, onNavigate }) {
+export default function OverviewPage({ dashboard, telemetry, history, onNavigate, onWakeGpu, wakingGpu = false }) {
   const ram = telemetry?.ram;
   const gpuList = telemetry?.gpu?.gpus || [];
   const sleepingDiscrete = gpuList.find((g) => g.suspended && g.vendor !== 'Intel');
@@ -121,10 +122,27 @@ export default function OverviewPage({ dashboard, telemetry, history, onNavigate
           badge={
             gpu ? (
               gpu.suspended ? (
-                <Badge tone="neutral">Suspended</Badge>
+                <Badge tone="warning">Sleeping</Badge>
               ) : (
                 <Badge tone="violet">Live</Badge>
               )
+            ) : null
+          }
+          footer={
+            onWakeGpu ? (
+              <Button
+                size="sm"
+                variant={gpu?.suspended ? 'primary' : 'secondary'}
+                icon={RefreshCw}
+                loading={wakingGpu}
+                className="w-full"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onWakeGpu();
+                }}
+              >
+                Wake &amp; Check GPU
+              </Button>
             ) : null
           }
           onClick={() => onNavigate('telemetry')}

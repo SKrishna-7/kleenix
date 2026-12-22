@@ -40,6 +40,7 @@ export default function App() {
   const [bootSteps, setBootSteps] = useState(INITIAL_BOOT_STEPS);
   const [splashVisible, setSplashVisible] = useState(true);
   const [splashMounted, setSplashMounted] = useState(true);
+  const [wakingGpu, setWakingGpu] = useState(false);
 
   useEffect(() => {
     const onKey = (e) => {
@@ -64,6 +65,20 @@ export default function App() {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4000);
   }, []);
+
+  const handleWakeGpu = useCallback(async () => {
+    setWakingGpu(true);
+    try {
+      const res = await apiFetch('/api/telemetry/gpu/refresh', { method: 'POST' });
+      if (res?.latest) setTelemetry(res.latest);
+      if (res?.history?.length) setHistory(res.history);
+      toast('Checked GPU status and updated model/VRAM specs');
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      setWakingGpu(false);
+    }
+  }, [toast]);
 
   const loadDashboard = useCallback(async () => {
     try {
@@ -176,6 +191,8 @@ export default function App() {
           telemetry={telemetry}
           history={history}
           onNavigate={setActiveTab}
+          onWakeGpu={handleWakeGpu}
+          wakingGpu={wakingGpu}
         />
       );
       break;
@@ -192,7 +209,16 @@ export default function App() {
       page = <GraveyardPage toast={toast} />;
       break;
     case 'telemetry':
-      page = <TelemetryPage telemetry={telemetry} history={history} connected={connected} toast={toast} />;
+      page = (
+        <TelemetryPage
+          telemetry={telemetry}
+          history={history}
+          connected={connected}
+          toast={toast}
+          onWakeGpu={handleWakeGpu}
+          wakingGpu={wakingGpu}
+        />
+      );
       break;
     case 'alerts':
       page = <AlertsPage toast={toast} />;

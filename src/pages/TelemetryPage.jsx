@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import {
   MemoryStick, Cpu, HardDrive, Thermometer, Zap, Gauge, Network, Server, Activity,
-  Square, Shield, Search, AlertTriangle,
+  Square, Shield, Search, AlertTriangle, Power, RefreshCw,
 } from 'lucide-react';
 import {
   ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip, CartesianGrid,
@@ -10,16 +10,23 @@ import { Card, SectionHeader, Badge, ProgressBar, Button, Modal } from '../compo
 import BoostPanel from '../components/BoostPanel.jsx';
 import { apiFetch, formatBytes, formatRate, formatUptime } from '../lib/api.js';
 
-export default function TelemetryPage({ telemetry, history, connected, toast }) {
+export default function TelemetryPage({
+  telemetry,
+  history,
+  connected,
+  toast,
+  onWakeGpu,
+  wakingGpu = false,
+}) {
   const [procSort, setProcSort] = useState('mem');
   const [procFilter, setProcFilter] = useState('');
   const [targetProc, setTargetProc] = useState(null); // { pid, command, user, memPercent, cpuPercent, rssBytes, memoryMB, source }
   const [killing, setKilling] = useState(false);
-  const [waking, setWaking] = useState(false);
 
   const ram = telemetry?.ram || {};
   const cpu = telemetry?.cpu || {};
   const gpuState = telemetry?.gpu || { available: false, gpus: [], processes: [] };
+  const hasSuspendedGpu = gpuState.gpus.some((g) => g.suspended);
   const storage = telemetry?.storage || { mounts: [], blockDevices: [], io: {} };
   const net = telemetry?.network || { rxBps: 0, txBps: 0, interfaces: [] };
 
@@ -34,18 +41,6 @@ export default function TelemetryPage({ telemetry, history, connected, toast }) 
   const ramUsedPct = ram.totalBytes ? (ram.usedBytes / ram.totalBytes) * 100 : 0;
   const ramCachePct = ram.totalBytes ? ((ram.cachedBytes || 0) / ram.totalBytes) * 100 : 0;
   const ramBufPct = ram.totalBytes ? ((ram.buffersBytes || 0) / ram.totalBytes) * 100 : 0;
-
-  async function handleWakeGpu() {
-    setWaking(true);
-    try {
-      await apiFetch('/api/telemetry/gpu/refresh', { method: 'POST' });
-      toast?.('Checked GPU status and cached model/VRAM specs');
-    } catch (err) {
-      toast?.(err.message, 'error');
-    } finally {
-      setWaking(false);
-    }
-  }
 
   async function handleEndTask(signal) {
     if (!targetProc) return;
@@ -75,11 +70,6 @@ export default function TelemetryPage({ telemetry, history, connected, toast }) 
         subtitle="Direct Linux kernel metrics (/proc, /sys/class/drm, nvidia-smi, df, lsblk)"
         actions={
           <div className="flex items-center gap-2">
-            {gpuState.gpus.some((g) => g.suspended) && (
-              <Button size="sm" variant="secondary" loading={waking} onClick={handleWakeGpu}>
-                Wake &amp; Check GPU
-              </Button>
-            )}
             <Badge tone={connected ? 'success' : 'warning'}>
               <span className={`w-1.5 h-1.5 rounded-full ${connected ? 'bg-emerald-500' : 'bg-amber-500'}`} />
               {connected ? 'Live Stream Active' : 'Reconnecting...'}
@@ -134,14 +124,27 @@ export default function TelemetryPage({ telemetry, history, connected, toast }) 
 
       {/* GPU Detailed Section */}
       <div className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-[var(--text)] flex items-center gap-2">
-            <Cpu className="w-4 h-4 text-violet-500" />
-            GPU Acceleration &amp; VRAM
-          </h2>
-          <Badge tone={gpuState.available ? 'violet' : 'neutral'}>
-            {gpuState.available ? `Source: ${gpuState.source}` : 'No GPU detected'}
-          </Badge>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <h2 className="text-sm font-semibold text-[var(--text)] flex items-center gap-2">
+              <Cpu className="w-4 h-4 text-violet-500" />
+              GPU Acceleration &amp; VRAM
+            </h2>
+            <Badge tone={gpuState.available ? 'violet' : 'neutral'}>
+              {gpuState.available ? `Source: ${gpuState.source}` : 'No GPU detected'}
+            </Badge>
+          </div>
+          {onWakeGpu && (
+            <Button
+              size="sm"
+              variant={hasSuspendedGpu ? 'primary' : 'secondary'}
+              icon={hasSuspendedGpu ? Power : RefreshCw}
+              loading={wakingGpu}
+              onClick={onWakeGpu}
+            >
+              Wake &amp; Check GPU
+            </Button>
+          )}
         </div>
 
         {gpuState.gpus.length > 0 ? (
@@ -160,7 +163,7 @@ export default function TelemetryPage({ telemetry, history, connected, toast }) 
                           {g.cardName ? g.cardName : `GPU ${g.index}`}
                         </Badge>
                         <h3 className="text-base font-semibold text-[var(--text)]">{g.name}</h3>
-                        {g.suspended && <Badge tone="neutral">Suspended (not polled)</Badge>}
+                        {g.suspended && <Badge tone="warning">Sleeping (not polled)</Badge>}
                       </div>
                       <p className="text-xs text-[var(--text-muted)] mt-1">
                         Vendor: {g.vendor || 'Not available'}
@@ -206,6 +209,13 @@ export default function TelemetryPage({ telemetry, history, connected, toast }) 
                       </div>
                     </div>
                   </div>
+
+                  {g.suspended && (
+                    <div className="mt-4 px-3 py-2.5 rounded-lg bg-[var(--primary-soft)] border border-indigo-200/70 dark:border-indigo-500/30 text-xs text-[var(--primary-text)]">
+                      <span className="font-semibold">Sleeping to save battery.</span> Background polling will not wake this GPU — use <span className="font-semibold">Wake &amp; Check GPU</span> above to probe live metrics.
+                      {g.cachedMemoryTotalMB ? ` Cached VRAM total: ${g.cachedMemoryTotalMB} MiB.` : ''}
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-4">
                     <div className="space-y-4">

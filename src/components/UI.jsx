@@ -1,5 +1,5 @@
 import React from 'react';
-import { X, CheckCircle2, AlertCircle, Info, AlertTriangle } from 'lucide-react';
+import { X, CheckCircle2, AlertCircle, Info, AlertTriangle, Loader2 } from 'lucide-react';
 
 export function Card({ children, className = '', padding = 'p-5', ...props }) {
   return (
@@ -16,6 +16,7 @@ export function Button({
   className = '',
   icon: Icon,
   disabled = false,
+  loading = false,
   ...props
 }) {
   const sizes = {
@@ -35,13 +36,14 @@ export function Button({
     success:
       'bg-[var(--success)] hover:opacity-90 text-white border border-transparent',
   };
+  const iconCls = size === 'sm' ? 'w-3.5 h-3.5' : 'w-4 h-4';
   return (
     <button
-      disabled={disabled}
+      disabled={disabled || loading}
       className={`inline-flex items-center justify-center font-medium transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap ${sizes[size]} ${variants[variant]} ${className}`}
       {...props}
     >
-      {Icon && <Icon className={size === 'sm' ? 'w-3.5 h-3.5' : 'w-4 h-4'} />}
+      {loading ? <Loader2 className={`${iconCls} animate-spin`} /> : Icon ? <Icon className={iconCls} /> : null}
       {children}
     </button>
   );
@@ -76,15 +78,27 @@ export function ProgressBar({ value = 0, color = 'var(--primary)', height = 'h-2
   );
 }
 
-export function StatCard({ title, value, subtitle, icon: Icon, iconBg, iconColor, percent, barColor, badge, onClick }) {
+export function StatCard({
+  title,
+  value,
+  subtitle,
+  icon: Icon,
+  iconBg,
+  iconColor,
+  percent,
+  barColor,
+  badge,
+  footer,
+  onClick,
+}) {
   return (
     <Card
       onClick={onClick}
-      className={`transition-all ${onClick ? 'cursor-pointer hover:border-[var(--border-strong)] hover:-translate-y-0.5' : ''}`}
+      className={`flex flex-col justify-between transition-all ${onClick ? 'cursor-pointer hover:border-[var(--border-strong)] hover:-translate-y-0.5' : ''}`}
     >
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <span className="text-xs font-medium text-[var(--text-muted)] uppercase tracking-wider">{title}</span>
             {badge}
           </div>
@@ -112,6 +126,7 @@ export function StatCard({ title, value, subtitle, icon: Icon, iconBg, iconColor
           />
         </div>
       )}
+      {footer && <div className="mt-3">{footer}</div>}
     </Card>
   );
 }
