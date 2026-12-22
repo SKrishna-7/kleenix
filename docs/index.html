@@ -720,7 +720,7 @@
             <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/>
           </svg>
         </button>
-        <a class="btn btn-primary btn-sm" href="https://github.com/SKrishna-7/kleenix/releases/download/v1.0.0/kleenix_1.0.0_amd64.deb">
+        <a class="btn btn-primary btn-sm" href="https://github.com/SKrishna-7/kleenix/releases/latest">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
           </svg>
@@ -734,9 +734,9 @@
     <!-- Hero -->
     <section class="hero">
       <div class="container">
-        <a class="pill" href="https://github.com/SKrishna-7/kleenix/releases/tag/v1.0.0">
+        <a class="pill" href="https://github.com/SKrishna-7/kleenix/releases/tag/v2.0.0">
           <span class="pill-dot"></span>
-          <span><strong>v1.0.0</strong> is live &mdash; 100% Free &amp; Open Source</span>
+          <span><strong>v2.0.0</strong> &mdash; Native Rust + Tauri v2 &bull; MIT Licensed</span>
           <span style="color:var(--muted)">&rarr;</span>
         </a>
         <h1>
@@ -744,14 +744,14 @@
           <span class="grad-text">crystal clear &amp; blazing fast.</span>
         </h1>
         <p class="lead">
-          A lightweight native desktop app for full-system storage analysis, safe junk cleaning,
+          A lightweight native Rust desktop app for full-system storage analysis, preview-bound junk cleaning,
           AI model VRAM checks, project bloat cleanup, and live RAM, GPU &amp; CPU monitoring &mdash;
-          with zero Electron bloat.
+          no Electron, no accounts, no local HTTP server.
         </p>
         <div class="hero-cta">
           <a
             class="btn btn-primary btn-dl"
-            href="https://github.com/SKrishna-7/kleenix/releases/download/v1.0.0/kleenix_1.0.0_amd64.deb"
+            href="https://github.com/SKrishna-7/kleenix/releases/latest"
           >
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
@@ -772,9 +772,9 @@
         </div>
         <div class="hero-meta">
           <span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg> Ubuntu &amp; Debian (amd64)</span>
-          <span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg> 46.8 MB &bull; Node.js 22 bundled</span>
-          <span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg> Native GTK3 + WebKit2GTK</span>
-          <span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg> Local-first &amp; private</span>
+          <span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg> ~5 MB &bull; Pure Rust + Tauri v2</span>
+          <span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg> In-process IPC (no HTTP server)</span>
+          <span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg> No accounts &bull; Local-first</span>
         </div>
 
         <!-- Interactive Preview -->
@@ -850,17 +850,17 @@
                 <div class="tab-pane" id="pane-cleaner">
                   <div class="mock-card" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
                     <div>
-                      <div class="kpi-lbl">Safe to reclaim</div>
+                      <div class="kpi-lbl">Previewed to reclaim</div>
                       <div style="font-size:24px;font-weight:800" class="mono">13.09 GB</div>
                     </div>
-                    <span class="badge-ok">OS Paths Protected</span>
+                    <span class="badge-ok">Preview-Bound &amp; Narrow Roots</span>
                   </div>
                   <div class="mock-card">
-                    <div class="row-item"><span>Browser &amp; App Caches</span><span class="mono">4.82 GB</span></div>
-                    <div class="row-item"><span>Package Manager Cache (apt / npm / pip)</span><span class="mono">3.41 GB</span></div>
-                    <div class="row-item"><span>Thumbnails &amp; Crash Reports</span><span class="mono">1.18 GB</span></div>
-                    <div class="row-item"><span>Old Journal &amp; System Logs</span><span class="mono">2.04 GB</span></div>
-                    <div class="row-item"><span>Docker Build Cache / Temp Files</span><span class="mono">1.64 GB</span></div>
+                    <div class="row-item"><span>Browser Caches (profiles blocked)</span><span class="mono">4.82 GB</span></div>
+                    <div class="row-item"><span>Package Caches (pip / npm / cargo / uv)</span><span class="mono">3.41 GB</span></div>
+                    <div class="row-item"><span>Thumbnails &amp; Shader Caches</span><span class="mono">1.18 GB</span></div>
+                    <div class="row-item"><span>User-owned /tmp (&gt;24h old)</span><span class="mono">1.64 GB</span></div>
+                    <div class="row-item"><span>Python &amp; Test Caches (excl. globals)</span><span class="mono">2.04 GB</span></div>
                   </div>
                 </div>
 
@@ -869,15 +869,15 @@
                   <div class="mock-card" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
                     <div>
                       <div class="kpi-lbl">Detected GPU</div>
-                      <div style="font-size:15px;font-weight:700">NVIDIA GeForce RTX 4050 Laptop (6,141 MiB VRAM)</div>
+                      <div style="font-size:15px;font-weight:700">NVIDIA / AMD / Intel (VRAM unknown when unreadable)</div>
                     </div>
                     <span class="badge-ok">Live Check</span>
                   </div>
                   <div class="mock-card">
                     <div class="row-item"><span>Llama 3.2 3B (Q4_K_M) &mdash; 2.2 GB VRAM</span><span class="badge-ok">Fits Comfortably</span></div>
                     <div class="row-item"><span>Qwen 2.5 Coder 7B (Q4_K_M) &mdash; 4.9 GB VRAM</span><span class="badge-ok">Fits GPU</span></div>
-                    <div class="row-item"><span>Mistral Nemo 12B (Q4_K_M) &mdash; 7.8 GB VRAM</span><span class="badge-warn">Needs Offload</span></div>
-                    <div class="row-item"><span>Llama 3.1 8B (FP16) &mdash; 16.0 GB VRAM</span><span class="badge-warn">CPU / RAM</span></div>
+                    <div class="row-item"><span>Mistral Nemo 12B (Q4_K_M) &mdash; 7.8 GB VRAM</span><span class="badge-warn">Partial Offload</span></div>
+                    <div class="row-item"><span>Llama 3.1 8B (FP16) &mdash; 16.0 GB VRAM</span><span class="badge-warn">Exceeds VRAM</span></div>
                   </div>
                 </div>
 
@@ -885,16 +885,16 @@
                 <div class="tab-pane" id="pane-graveyard">
                   <div class="mock-card" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
                     <div>
-                      <div class="kpi-lbl">Rebuildable dev artifacts found</div>
+                      <div class="kpi-lbl">Marker-verified rebuildable folders</div>
                       <div style="font-size:24px;font-weight:800" class="mono">3.36 GB <span style="font-size:13px;color:var(--muted);font-weight:500">across 11 projects</span></div>
                     </div>
-                    <span class="badge-ok">Source &amp; .git Kept Safe</span>
+                    <span class="badge-ok">Git-Tracked Files Refused</span>
                   </div>
                   <div class="mock-card">
                     <div class="row-item"><span class="mono">~/projects/old-web/node_modules</span><span class="mono">980 MB</span></div>
-                    <div class="row-item"><span class="mono">~/projects/ml-exp/.venv</span><span class="mono">1.42 GB</span></div>
+                    <div class="row-item"><span class="mono">~/projects/ml-exp/.venv</span><span class="mono">1.42 GB (Trash)</span></div>
                     <div class="row-item"><span class="mono">~/projects/rust-cli/target</span><span class="mono">640 MB</span></div>
-                    <div class="row-item"><span class="mono">~/projects/demo-app/dist</span><span class="mono">320 MB</span></div>
+                    <div class="row-item"><span class="mono">~/projects/demo-app/dist</span><span class="mono">320 MB (Trash)</span></div>
                   </div>
                 </div>
               </div>
@@ -905,20 +905,20 @@
         <!-- Metrics Strip -->
         <div class="stats-strip">
           <div>
-            <div class="stat-num mono">46.8 MB</div>
-            <div class="stat-cap">Self-contained .deb installer</div>
+            <div class="stat-num mono">~5 MB</div>
+            <div class="stat-cap">Native Rust .deb installer</div>
           </div>
           <div>
             <div class="stat-num mono">0 MB</div>
-            <div class="stat-cap">Electron runtime bloat</div>
+            <div class="stat-cap">Electron or Node.js runtime</div>
           </div>
           <div>
-            <div class="stat-num mono">10</div>
-            <div class="stat-cap">Safe junk cleaning categories</div>
+            <div class="stat-num mono">8</div>
+            <div class="stat-cap">Narrow-root cleaner categories</div>
           </div>
           <div>
-            <div class="stat-num mono">100%</div>
-            <div class="stat-cap">Free &amp; local-first storage</div>
+            <div class="stat-num mono">MIT</div>
+            <div class="stat-cap">Open source &amp; no accounts</div>
           </div>
         </div>
       </div>
@@ -929,8 +929,8 @@
       <div class="container">
         <div class="sec-head">
           <span class="eyebrow">Everything Built In</span>
-          <h2>One desktop app to understand, clean &amp; monitor Linux.</h2>
-          <p>Replace five disconnected terminal tools with a crisp, unified interface built specifically for Ubuntu &amp; Debian power users.</p>
+          <h2>One native Rust app to understand, clean &amp; monitor Linux.</h2>
+          <p>Built specifically for Ubuntu &amp; Debian developers and local AI users, with preview-first cleanup and zero cloud accounts.</p>
         </div>
         <div class="features-grid">
           <article class="feat-card">
@@ -938,42 +938,42 @@
               <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
             </div>
             <h3>Full-System Disk Analyzer</h3>
-            <p>Scan your entire filesystem, inspect folder sizes, track changes with <strong>Storage Time Machine</strong> snapshots, and hunt down duplicate files via SHA-256.</p>
+            <p>Parallel scan with allocated-block accounting, hard-link deduplication, <strong>Storage History</strong> snapshots, and SHA-256 duplicate checks. Partial scans are clearly labeled.</p>
           </article>
           <article class="feat-card">
             <div class="feat-icon emerald">
               <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"/></svg>
             </div>
-            <h3>Safe 10-Category Junk Cleaner</h3>
-            <p>Clear browser caches, package caches, thumbnails, crash reports, and temp files with built-in OS and protected-path safeguards so critical files are never touched.</p>
+            <h3>Safe 8-Category Junk Cleaner</h3>
+            <p>Preview-bound cleanup across narrow allowlisted roots (never blanket <code class="mono">$HOME</code>), with handle-relative deletion, symlink refusal, live progress, and cancel support.</p>
           </article>
           <article class="feat-card">
             <div class="feat-icon violet">
               <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44A2.5 2.5 0 0 1 4 17.5a2.5 2.5 0 0 1 0-5 2.5 2.5 0 0 1 1.5-4.5A2.5 2.5 0 0 1 9.5 2z"/><path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44A2.5 2.5 0 0 0 20 17.5a2.5 2.5 0 0 0 0-5 2.5 2.5 0 0 0-1.5-4.5A2.5 2.5 0 0 0 14.5 2z"/></svg>
             </div>
             <h3>AI Model Hub &amp; VRAM Fit</h3>
-            <p>Instantly see which local LLMs fit inside your detected GPU VRAM before downloading gigabytes of weights &mdash; powered by live <code class="mono">nvidia-smi</code> readings.</p>
+            <p>Lists whole Hugging Face <code class="mono">models--*</code> folders (tokens blocked), Ollama manifests (removed via <code class="mono">ollama rm</code> with warning), and standalone weights. Reports <code class="mono">VRAM unknown</code> when unreadable.</p>
           </article>
           <article class="feat-card">
             <div class="feat-icon amber">
               <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7v10a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-6l-2-2H5a2 2 0 0 0-2 2z"/></svg>
             </div>
             <h3>Project Graveyard Cleaner</h3>
-            <p>Automatically spots forgotten <code class="mono">node_modules</code>, Python venvs, and build caches across dev folders while leaving your source code and <code class="mono">.git</code> untouched.</p>
+            <p>Requires matching project markers (<code class="mono">package.json</code>, <code class="mono">Cargo.toml</code>, etc.), skips global tool/editor dirs, moves <code class="mono">dist</code>/<code class="mono">build</code>/<code class="mono">venv</code> to Trash, and refuses git-tracked files or nested <code class="mono">.git</code> repos.</p>
           </article>
           <article class="feat-card">
             <div class="feat-icon sky">
               <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
             </div>
             <h3>Live RAM / GPU / CPU Monitor</h3>
-            <p>Real-time telemetry with NVMe temperature, PC Health Score (0&ndash;100), <strong>End Task</strong> (<code class="mono">SIGTERM</code>/<code class="mono">SIGKILL</code>), and one-click <strong>Boost Mode</strong> to free memory.</p>
+            <p>Reads NVIDIA (<code class="mono">nvidia-smi</code>, skipped when runtime-suspended), AMD (<code class="mono">amdgpu</code> sysfs + <code class="mono">hwmon</code>), and Intel (<code class="mono">i915</code>/<code class="mono">xe</code> frequency). Safe <strong>End Task</strong> checks PID ownership and <code class="mono">start_time</code>.</p>
           </article>
           <article class="feat-card">
             <div class="feat-icon rose">
               <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
             </div>
-            <h3>Ctrl+K &amp; Update Alerts</h3>
-            <p>Jump straight to any file, app, or tool with the global command palette. Built-in desktop notifications and in-app banners alert you whenever a new release drops.</p>
+            <h3>Ctrl+K &amp; Notify-Only Updates</h3>
+            <p>Jump straight to any section with the command palette. Update checks query public GitHub Releases over HTTPS (5s timeout, silent on failure) and never auto-install binaries.</p>
           </article>
         </div>
       </div>
@@ -985,15 +985,15 @@
         <div class="sec-head">
           <span class="eyebrow">Quick Setup</span>
           <h2>Up and running in 30 seconds.</h2>
-          <p>Node.js 22 is bundled right inside the <code class="mono">.deb</code> package &mdash; no extra runtimes or Docker containers required.</p>
+          <p>Pure Rust binary with zero Node.js or Electron runtime required &mdash; just native GTK3 and WebKit2GTK 4.1.</p>
         </div>
         <div class="install-box">
           <div class="steps">
             <div class="step">
               <div class="step-num">1</div>
               <div>
-                <h4>Download the installer</h4>
-                <p>Grab <code class="mono">kleenix_1.0.0_amd64.deb</code> (46.8 MB) directly from GitHub Releases.</p>
+                <h4>Download &amp; verify</h4>
+                <p>Grab <code class="mono">Kleenix_2.0.0_amd64.deb</code> (~5 MB) and <code class="mono">SHA256SUMS</code> from GitHub Releases.</p>
               </div>
             </div>
             <div class="step">
@@ -1007,7 +1007,7 @@
               <div class="step-num">3</div>
               <div>
                 <h4>Launch Kleenix</h4>
-                <p>Run <code class="mono">kleenix</code> in your terminal or open it from the Ubuntu application menu.</p>
+                <p>Run <code class="mono">kleenix</code> in your terminal or open it from the application menu. No sign-in required.</p>
               </div>
             </div>
           </div>
@@ -1016,8 +1016,9 @@
               <span class="mono">bash &mdash; Ubuntu / Debian</span>
               <button class="copy-btn" id="copyInstallBtn" type="button">Copy command</button>
             </div>
-            <div class="term-body mono" id="installCmd"><span class="comment"># Download &amp; install Kleenix v1.0.0</span>
-<span class="prompt">$ </span>sudo apt install ./kleenix_1.0.0_amd64.deb
+            <div class="term-body mono" id="installCmd"><span class="comment"># Verify checksum &amp; install Kleenix 2.0.0</span>
+<span class="prompt">$ </span>sha256sum -c SHA256SUMS
+<span class="prompt">$ </span>sudo apt install ./Kleenix_2.0.0_amd64.deb
 <span class="prompt">$ </span>kleenix</div>
           </div>
         </div>
@@ -1029,36 +1030,36 @@
       <div class="container">
         <div class="sec-head">
           <span class="eyebrow">Built For Trust</span>
-          <h2>Local-first, lightweight &amp; transparent.</h2>
-          <p>A system cleaner should earn your trust &mdash; not slow down your machine or upload your files.</p>
+          <h2>Local-first, hardened &amp; transparent.</h2>
+          <p>A system cleaner should earn your trust &mdash; not require an account, run as root, or upload your files.</p>
         </div>
         <div class="trust-grid">
           <div class="trust-item">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
             <div>
-              <h4>Protected System Paths</h4>
-              <p>OS directories and the Kleenix process itself are hard-guarded from accidental deletion or End Task.</p>
+              <h4>Narrow Roots &amp; Blocklist</h4>
+              <p>OS paths, credentials, browser/editor profiles, <code class="mono">.env</code> files, and Hugging Face tokens are blocked. Deletes are bound to a preview ID and never follow symlinks.</p>
             </div>
           </div>
           <div class="trust-item">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
             <div>
-              <h4>100% Local Data &amp; Logs</h4>
-              <p>Disk scans, snapshots, and activity logs live exclusively in local SQLite on <code class="mono">127.0.0.1</code>. Nothing is uploaded.</p>
+              <h4>Private Local Storage</h4>
+              <p>Scans, history, and deletion logs stay in owner-only SQLite under <code class="mono">~/.local/share/kleenix/</code>. No local HTTP server is started.</p>
             </div>
           </div>
           <div class="trust-item">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
             <div>
-              <h4>Featherweight Idle CPU</h4>
-              <p>Pauses background hardware polling automatically when idle, disables WebGL, and cleanly shuts down when closed.</p>
+              <h4>Honest Opt-In Telemetry</h4>
+              <p>Usage ping is <strong>off by default</strong> (and disabled with an empty endpoint in this build). Only update checks hit GitHub Releases over HTTPS.</p>
             </div>
           </div>
           <div class="trust-item">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
             <div>
-              <h4>Open Source &amp; Verified</h4>
-              <p>Every line of source code is public on GitHub and every release <code class="mono">.deb</code> includes a SHA-256 checksum.</p>
+              <h4>MIT Licensed &amp; Checksummed</h4>
+              <p>Full Rust &amp; React source code is open on GitHub under the MIT license, with SHA-256 checksums for every <code class="mono">.deb</code> release.</p>
             </div>
           </div>
         </div>
@@ -1074,24 +1075,24 @@
         </div>
         <div class="faq-list">
           <details class="faq" open>
-            <summary>Is Kleenix completely free?</summary>
-            <p>Yes. Kleenix is 100% free with no subscriptions, paywalls, or license keys. First launch uses a simple passwordless email verification code (no passwords) just to keep track of active releases.</p>
+            <summary>Is Kleenix completely free? Do I need an account?</summary>
+            <p>Yes &mdash; Kleenix is 100% free and MIT licensed. There are <strong>no accounts, no login, no email verification, and no subscriptions</strong>.</p>
           </details>
           <details class="faq">
-            <summary>Do I need Node.js installed separately?</summary>
-            <p>No. The standalone <code class="mono">kleenix_1.0.0_amd64.deb</code> bundles Node.js 22 internally, and <code class="mono">apt</code> installs the native GTK3 and WebKit2GTK 4.1 dependencies automatically.</p>
+            <summary>Do I need Node.js or Electron installed?</summary>
+            <p>No. Kleenix 2.0.0 is a native Rust + Tauri v2 desktop app (~5 MB <code class="mono">.deb</code>). <code class="mono">apt</code> installs only the native GTK3 and WebKit2GTK 4.1 system libraries.</p>
           </details>
           <details class="faq">
-            <summary>Which Linux distributions are supported?</summary>
-            <p>Any 64-bit (<code class="mono">amd64</code>) Ubuntu or Debian-based distribution including Ubuntu 22.04/24.04+, Linux Mint, Pop!_OS, and Debian 12+. GPU telemetry works best with NVIDIA drivers (<code class="mono">nvidia-smi</code>).</p>
+            <summary>Which GPUs and distributions are supported?</summary>
+            <p>Built for 64-bit (<code class="mono">amd64</code>) Ubuntu 22.04/24.04+ and Debian 12+. NVIDIA gets full metrics via <code class="mono">nvidia-smi</code> (skipped when runtime-suspended), AMD uses <code class="mono">amdgpu</code> sysfs + <code class="mono">hwmon</code>, and Intel uses <code class="mono">i915</code>/<code class="mono">xe</code> frequency fields. Missing metrics show <strong>Not available</strong>.</p>
           </details>
           <details class="faq">
-            <summary>Do my files or activity logs ever leave my computer?</summary>
-            <p>Never. All scans, junk detection, duplicate checks, and local audit logs stay exclusively on your machine inside SQLite and bind only to localhost (<code class="mono">127.0.0.1</code>).</p>
+            <summary>What leaves my computer over the network?</summary>
+            <p>Only the notify-only GitHub Releases update check (<code class="mono">SKrishna-7/kleenix</code> over HTTPS). The optional anonymous usage ping is off by default and has an empty endpoint in this build. See <code class="mono">PRIVACY.md</code> on GitHub for full details.</p>
           </details>
           <details class="faq">
-            <summary>How do I get notified about updates?</summary>
-            <p>Kleenix automatically checks for new versions on launch, shows a native Ubuntu notification and an in-app banner with a direct download link, and lets you check manually inside <strong>Settings &rarr; Software Updates</strong>.</p>
+            <summary>How does Kleenix avoid accidental data loss?</summary>
+            <p>Every feature is limited to narrow allowed roots, checked against a blocklist (credentials, profiles, tokens, <code class="mono">.env</code> files), previewed with a single-use <code class="mono">previewId</code>, and verified against file identity right before deleting. See <code class="mono">SECURITY.md</code> for the documented <code class="mono">trash</code> crate TOCTOU note.</p>
           </details>
         </div>
       </div>
@@ -1101,16 +1102,16 @@
     <div class="container">
       <section class="cta-card">
         <h2>Ready to reclaim gigabytes on Linux?</h2>
-        <p>Install Kleenix v1.0.0 in under a minute. Free forever, open source, and built to stay out of your way.</p>
+        <p>Install Kleenix 2.0.0 in under a minute. MIT licensed, local-first, and zero bloat.</p>
         <div class="hero-cta" style="margin-bottom:0">
           <a
             class="btn btn-primary btn-dl"
-            href="https://github.com/SKrishna-7/kleenix/releases/download/v1.0.0/kleenix_1.0.0_amd64.deb"
+            href="https://github.com/SKrishna-7/kleenix/releases/latest"
           >
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
             </svg>
-            Download Kleenix v1.0.0 (.deb)
+            Download Kleenix 2.0.0 (.deb)
           </a>
           <a
             class="btn btn-secondary btn-dl"
@@ -1133,11 +1134,12 @@
             <path d="M4 7.5L12 3l8 4.5v9L12 21l-8-4.5v-9z"/>
           </svg>
         </span>
-        <span>&copy; 2026 Kleenix &mdash; Native Linux Storage &amp; Telemetry</span>
+        <span>&copy; 2026 Kleenix &mdash; MIT Licensed &bull; Native Rust Linux Storage &amp; Telemetry</span>
       </div>
       <div class="foot-links">
         <a href="https://github.com/SKrishna-7/kleenix" target="_blank" rel="noopener noreferrer">GitHub</a>
-        <a href="https://github.com/SKrishna-7/kleenix/releases/latest" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/SKrishna-7/kleenix/blob/main/PRIVACY.md" target="_blank" rel="noopener noreferrer">Privacy</a>
+        <a href="https://github.com/SKrishna-7/kleenix/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">Security</a>
         <a href="https://github.com/SKrishna-7/kleenix/issues" target="_blank" rel="noopener noreferrer">Report an Issue</a>
       </div>
     </div>
@@ -1175,7 +1177,7 @@
     // One-click copy install command
     const copyBtn = document.getElementById('copyInstallBtn');
     copyBtn.addEventListener('click', async () => {
-      const cmd = 'sudo apt install ./kleenix_1.0.0_amd64.deb\nkleenix';
+      const cmd = 'sha256sum -c SHA256SUMS\nsudo apt install ./Kleenix_2.0.0_amd64.deb\nkleenix';
       try {
         await navigator.clipboard.writeText(cmd);
         copyBtn.textContent = 'Copied!';

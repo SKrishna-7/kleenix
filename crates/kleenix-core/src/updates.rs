@@ -61,14 +61,38 @@ impl Default for UpdateChecker {
     }
 }
 
+fn is_allowed_github_https_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    host == "api.github.com"
+        || host == "github.com"
+        || host.ends_with(".github.com")
+        || host.ends_with(".githubusercontent.com")
+}
+
 impl UpdateChecker {
     pub fn new() -> Self {
         Self::with_endpoint(GITHUB_RELEASES_LATEST_URL.to_string())
     }
 
     fn with_endpoint(endpoint: String) -> Self {
+        let policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            if is_allowed_github_https_url(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        });
         let http = reqwest::Client::builder()
             .timeout(UPDATE_TIMEOUT)
+            .redirect(policy)
             .build()
             .ok();
         Self {
@@ -360,5 +384,77 @@ mod tests {
             .await;
         assert!(!r_off.update_available);
         assert!(r_off.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn blocks_redirects_leaving_https_or_github() {
+        assert!(is_allowed_github_https_url(
+            &reqwest::Url::parse("https://api.github.com/repos/SKrishna-7/kleenix/releases/latest")
+                .unwrap()
+        ));
+        assert!(is_allowed_github_https_url(
+            &reqwest::Url::parse("https://github.com/SKrishna-7/kleenix/releases/tag/v2.0.0")
+                .unwrap()
+        ));
+        assert!(is_allowed_github_https_url(
+            &reqwest::Url::parse("https://objects.githubusercontent.com/foo").unwrap()
+        ));
+        assert!(!is_allowed_github_https_url(
+            &reqwest::Url::parse("http://api.github.com/repos/SKrishna-7/kleenix/releases/latest")
+                .unwrap()
+        ));
+        assert!(!is_allowed_github_https_url(
+            &reqwest::Url::parse("https://evil.example.com/releases/latest").unwrap()
+        ));
+        assert!(!is_allowed_github_https_url(
+            &reqwest::Url::parse("https://github.com.evil.example/foo").unwrap()
+        ));
+        assert!(!is_allowed_github_https_url(
+            &reqwest::Url::parse("https://user:pass@api.github.com/foo").unwrap()
+        ));
+
+        // Ensure a 302 redirect to a non-GitHub HTTP target is NOT followed.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let hit_target = Arc::new(AtomicBool::new(false));
+        let hit_bg = hit_target.clone();
+        let t_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = target.accept().await {
+                hit_bg.store(true, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"tag_name":"v9.9.9"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let redir = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir.local_addr().unwrap();
+        let r_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = redir.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let info = UpdateChecker::with_endpoint(format!("http://{redir_addr}/start"))
+            .check_for_app_update(true)
+            .await;
+        r_task.abort();
+        t_task.abort();
+        assert!(
+            !hit_target.load(Ordering::SeqCst),
+            "must not follow redirect outside HTTPS/GitHub"
+        );
+        assert!(!info.update_available);
     }
 }

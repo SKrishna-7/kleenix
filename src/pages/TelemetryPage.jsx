@@ -234,16 +234,22 @@ export default function TelemetryPage({ telemetry, history, connected, toast }) 
                                   {p.memoryMB != null ? `${p.memoryMB} MiB` : 'Not available'}
                                 </span>
                                 <button
+                                  disabled={p.startTime == null}
                                   onClick={() =>
                                     setTargetProc({
                                       pid: p.pid,
+                                      startTime: p.startTime,
                                       command: p.name,
                                       memoryMB: p.memoryMB,
                                       source: 'GPU Compute',
                                     })
                                   }
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-[var(--danger-soft)] text-[var(--danger)] hover:bg-red-500 hover:text-white transition-colors cursor-pointer shrink-0"
-                                  title={`End GPU task (PID ${p.pid})`}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-[var(--danger-soft)] text-[var(--danger)] hover:bg-red-500 hover:text-white transition-colors cursor-pointer shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+                                  title={
+                                    p.startTime == null
+                                      ? 'Cannot safely end process without verified start time'
+                                      : `End GPU task (PID ${p.pid})`
+                                  }
                                 >
                                   <Square className="w-2.5 h-2.5 fill-current" /> End
                                 </button>

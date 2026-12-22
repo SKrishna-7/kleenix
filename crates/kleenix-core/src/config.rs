@@ -30,7 +30,11 @@ impl AppConfig {
         let logs_dir = base_dir.join("logs");
         let _ = fs::create_dir_all(&data_dir);
         let _ = fs::create_dir_all(&logs_dir);
+        set_private_dir_perms(&base_dir);
+        set_private_dir_perms(&data_dir);
+        set_private_dir_perms(&logs_dir);
         let db_path = data_dir.join("kleenix.db");
+        set_private_file_perms(&db_path);
 
         Self {
             data_dir,
@@ -41,10 +45,39 @@ impl AppConfig {
     }
 }
 
+pub fn set_private_dir_perms(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+pub fn set_private_file_perms(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.is_file() && !meta.file_type().is_symlink() {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 /// Initializes local rotating structured logging via `tracing`.
 /// Never writes secrets or user file contents.
 pub fn init_logging(logs_dir: &Path) {
     let _ = fs::create_dir_all(logs_dir);
+    set_private_dir_perms(logs_dir);
     let file_appender = tracing_appender::rolling::daily(logs_dir, "kleenix.log");
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));

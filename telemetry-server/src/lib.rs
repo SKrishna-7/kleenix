@@ -524,6 +524,9 @@ mod tests {
         assert!(validate_admin_secret("short-secret").is_err());
         assert!(validate_admin_secret("aaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_err());
         assert!(validate_admin_secret("ababa-ababa-ababa-ababa-").is_err());
+        assert!(validate_admin_secret("passwordpasswordpassword12").is_err());
+        assert!(validate_admin_secret("abc123abc123abc123abc123").is_err());
+        assert!(validate_admin_secret("kleenix-kleenix-kleenix-1").is_err());
         assert!(validate_admin_secret(TEST_SECRET).is_ok());
     }
 
@@ -685,6 +688,17 @@ mod tests {
         let raw_text = String::from_utf8_lossy(&raw_db_bytes);
         assert!(!raw_text.contains("198.51.100.9"));
         assert!(!raw_text.contains("SecretBrowser"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join("telemetry.db"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
     #[tokio::test]

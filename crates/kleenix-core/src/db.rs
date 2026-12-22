@@ -28,6 +28,9 @@ impl Database {
         };
         db.migrate()?;
         db.seed_defaults()?;
+        crate::config::set_private_file_perms(path);
+        crate::config::set_private_file_perms(&PathBuf::from(format!("{}-wal", path.display())));
+        crate::config::set_private_file_perms(&PathBuf::from(format!("{}-shm", path.display())));
         Ok(db)
     }
 
@@ -452,5 +455,16 @@ mod tests {
             reopened.get_setting_string("workspace_name", "fallback"),
             "Dev Box"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn db_file_permissions_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("private.db");
+        let _db = Database::open(&db_path).unwrap();
+        let mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

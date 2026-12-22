@@ -50,6 +50,22 @@ impl TelemetryDb {
              );
              CREATE INDEX IF NOT EXISTS idx_installs_last_seen ON installs(last_seen);",
         )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [
+                path.to_string(),
+                format!("{path}-wal"),
+                format!("{path}-shm"),
+            ] {
+                if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                    if meta.is_file() && !meta.file_type().is_symlink() {
+                        let _ =
+                            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+                    }
+                }
+            }
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })

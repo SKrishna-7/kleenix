@@ -797,6 +797,7 @@ impl JunkCleaner {
         let total = item_ids.len() as u64;
         let mut cancelled_now = false;
         let mut skipped_count: u64 = 0;
+        let mut skipped_protected: Vec<String> = Vec::new();
 
         self.set_progress(json!({
             "phase": "cleaning",
@@ -857,6 +858,19 @@ impl JunkCleaner {
                     freed_bytes = freed_bytes.saturating_add(outcome.bytes_freed);
                     items_cleaned = items_cleaned.saturating_add(1);
                     cleaned_paths.push(outcome.path.clone());
+                    let skip_reason = if outcome.skipped_paths.is_empty() {
+                        None
+                    } else {
+                        for sp in &outcome.skipped_paths {
+                            skipped_protected.push(sp.clone());
+                            errors.push(json!({
+                                "id": item.id,
+                                "path": sp,
+                                "error": "Skipped protected or different-user nested entry"
+                            }));
+                        }
+                        Some(format!("skipped_protected={}", outcome.skipped_paths.len()))
+                    };
                     self.db.log_deletion(
                         "cleaner.clean",
                         Some(&item.id),
@@ -864,11 +878,17 @@ impl JunkCleaner {
                         item.size_bytes,
                         outcome.bytes_freed,
                         mode_str,
-                        "ok",
-                        None,
+                        if outcome.skipped_paths.is_empty() {
+                            "ok"
+                        } else {
+                            "partial"
+                        },
+                        skip_reason.as_deref(),
                     );
-                    if let Ok(mut g) = self.item_index.lock() {
-                        g.remove(id);
+                    if outcome.skipped_paths.is_empty() {
+                        if let Ok(mut g) = self.item_index.lock() {
+                            g.remove(id);
+                        }
                     }
                 }
                 Err(e) => {
@@ -914,6 +934,7 @@ impl JunkCleaner {
             "dryRun": false,
             "cancelled": cancelled_now,
             "skippedCount": skipped_count,
+            "skippedPaths": skipped_protected,
             "preview": [],
             "freedBytes": freed_bytes,
             "itemsCleaned": items_cleaned,

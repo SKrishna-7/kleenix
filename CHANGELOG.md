@@ -33,5 +33,5 @@ Complete rewrite from Node.js/Python into native Rust + Tauri v2 with production
 
 ### Known Limitations
 - Residual TOCTOU window in `trash::delete(path)` because the `trash` crate accepts a path rather than a directory fd (documented in `SECURITY.md` and `crates/kleenix-core/src/safety.rs`).
-- GPU telemetry is richest on NVIDIA (`nvidia-smi`); AMD and Intel use basic `/sys/class/drm` sysfs fallback without temperatures, power, clocks, fan speed, or per-process GPU memory.
+- GPU telemetry is richest on NVIDIA (`nvidia-smi`); AMD reads `amdgpu` sysfs + `hwmon` (no `rocm-smi` / per-process VRAM); Intel reads `i915`/`xe` frequency + optional `hwmon` (no `intel_gpu_top`). Missing metrics show `Not available`, and runtime-suspended NVIDIA GPUs are not woken.
 - Opt-in usage ping endpoint (`USAGE_PING_ENDPOINT`) is intentionally empty until the telemetry server is deployed.

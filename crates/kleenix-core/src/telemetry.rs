@@ -1473,40 +1473,46 @@ fn query_nvidia_smi(
         })
         .collect();
 
-    let procs = if refresh_procs {
-        run_cmd_with_timeout(
-            "nvidia-smi",
-            &[
-                "--query-compute-apps=gpu_bus_id,pid,process_name,used_memory",
-                "--format=csv,noheader,nounits",
-            ],
-            Duration::from_secs(2),
-        )
-        .ok()
-        .filter(|o| o.success)
-        .map(|o| {
-            o.stdout
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .filter_map(|line| {
-                    let cols: Vec<&str> = line.split(',').map(str::trim).collect();
-                    let pid = cols.get(1).and_then(|v| v.parse::<i32>().ok())?;
-                    let pci = cols.first().and_then(|v| normalize_pci_bus_id(v));
-                    Some(json!({
-                        "pciAddress": pci,
-                        "pid": pid,
-                        "name": cols.get(2).copied().unwrap_or("process"),
-                        "memoryMB": parse_opt_f64(cols.get(3)),
-                    }))
-                })
-                .collect()
-        })
-        .unwrap_or(cached_procs)
-    } else {
-        cached_procs
-    };
-
+    let procs = query_nvidia_smi_procs(refresh_procs, cached_procs);
     Some((gpus, procs))
+}
+
+fn parse_nvidia_compute_apps(stdout: &str) -> Vec<Value> {
+    stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+            let pid = cols.get(1).and_then(|v| v.parse::<i32>().ok())?;
+            let pci = cols.first().and_then(|v| normalize_pci_bus_id(v));
+            let start_time = read_process_start_time(pid);
+            Some(json!({
+                "pciAddress": pci,
+                "pid": pid,
+                "startTime": start_time,
+                "name": cols.get(2).copied().unwrap_or("process"),
+                "memoryMB": parse_opt_f64(cols.get(3)),
+            }))
+        })
+        .collect()
+}
+
+fn query_nvidia_smi_procs(refresh_procs: bool, cached_procs: Vec<Value>) -> Vec<Value> {
+    if !refresh_procs {
+        return cached_procs;
+    }
+    run_cmd_with_timeout(
+        "nvidia-smi",
+        &[
+            "--query-compute-apps=gpu_bus_id,pid,process_name,used_memory",
+            "--format=csv,noheader,nounits",
+        ],
+        Duration::from_secs(2),
+    )
+    .ok()
+    .filter(|o| o.success)
+    .map(|o| parse_nvidia_compute_apps(&o.stdout))
+    .unwrap_or(cached_procs)
 }
 
 fn read_gpu_metrics(refresh_procs: bool, cached_procs: Vec<Value>) -> (Value, Vec<Value>) {
@@ -1939,5 +1945,20 @@ mod tests {
         assert!(gpus[1]["utilizationPercent"].is_null());
         assert!(gpus[1]["memoryTotalMB"].is_null());
         assert!(gpus[1]["memoryPercent"].is_null());
+    }
+
+    #[test]
+    fn nvidia_compute_apps_populates_start_time() {
+        let me = std::process::id() as i32;
+        let sample = format!(
+            "00000000:01:00.0, {me}, self-proc, 128\n00000000:01:00.0, 9999999, gone-proc, [N/A]\n"
+        );
+        let procs = parse_nvidia_compute_apps(&sample);
+        assert_eq!(procs.len(), 2);
+        assert_eq!(procs[0]["pciAddress"], "0000:01:00.0");
+        assert!(procs[0]["startTime"].as_u64().is_some());
+        assert_eq!(procs[0]["memoryMB"], 128.0);
+        assert!(procs[1]["startTime"].is_null());
+        assert!(procs[1]["memoryMB"].is_null());
     }
 }

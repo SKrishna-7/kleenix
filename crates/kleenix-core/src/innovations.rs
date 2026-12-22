@@ -1194,6 +1194,7 @@ impl InnovationsService {
             .ok_or(AppError::PreviewRequired)?;
 
         let removed: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut skipped_protected: Vec<String> = Vec::new();
         for id in ids {
             let Some(item) = approved.get(id) else {
                 errors.push(
@@ -1207,6 +1208,44 @@ impl InnovationsService {
             } else {
                 "permanent"
             };
+            if !rebuild.contains(item.name.as_str())
+                || !required_markers_for(&item.name)
+                    .iter()
+                    .any(|m| item.project_dir.join(m).exists())
+            {
+                let msg = "Matching project marker is missing or folder is no longer eligible"
+                    .to_string();
+                self.db.log_deletion(
+                    "graveyard.clean",
+                    Some(id),
+                    &ps,
+                    item.size_bytes,
+                    0,
+                    mode_str,
+                    "error",
+                    Some(&msg),
+                );
+                errors.push(json!({ "id": id, "path": ps, "error": msg }));
+                continue;
+            }
+            if let Err(e) = self
+                .policy
+                .validate_scoped_artifact(&item.path, &item.project_dir)
+            {
+                let msg = e.to_string();
+                self.db.log_deletion(
+                    "graveyard.clean",
+                    Some(id),
+                    &ps,
+                    item.size_bytes,
+                    0,
+                    mode_str,
+                    "error",
+                    Some(&msg),
+                );
+                errors.push(json!({ "id": id, "path": ps, "error": msg }));
+                continue;
+            }
             if let Err(e) = check_git_tracked_files(&item.project_dir, &item.name) {
                 let msg = e.to_string();
                 self.db.log_deletion(
@@ -1233,6 +1272,19 @@ impl InnovationsService {
                 Ok(outcome) => {
                     freed_bytes = freed_bytes.saturating_add(outcome.bytes_freed);
                     cleaned_count = cleaned_count.saturating_add(1);
+                    let skip_reason = if outcome.skipped_paths.is_empty() {
+                        None
+                    } else {
+                        for sp in &outcome.skipped_paths {
+                            skipped_protected.push(sp.clone());
+                            errors.push(json!({
+                                "id": id,
+                                "path": sp,
+                                "error": "Skipped protected nested entry"
+                            }));
+                        }
+                        Some(format!("skipped_protected={}", outcome.skipped_paths.len()))
+                    };
                     self.db.log_deletion(
                         "graveyard.clean",
                         Some(id),
@@ -1240,11 +1292,17 @@ impl InnovationsService {
                         item.size_bytes,
                         outcome.bytes_freed,
                         mode_str,
-                        "ok",
-                        None,
+                        if outcome.skipped_paths.is_empty() {
+                            "ok"
+                        } else {
+                            "partial"
+                        },
+                        skip_reason.as_deref(),
                     );
-                    if let Ok(mut g) = self.graveyard_index.lock() {
-                        g.remove(id);
+                    if outcome.skipped_paths.is_empty() {
+                        if let Ok(mut g) = self.graveyard_index.lock() {
+                            g.remove(id);
+                        }
                     }
                 }
                 Err(e) => {
@@ -1315,6 +1373,7 @@ impl InnovationsService {
             "preview": [],
             "freedBytes": freed_bytes,
             "cleanedCount": cleaned_count,
+            "skippedPaths": skipped_protected,
             "errors": errors,
             "updatedScan": updated,
         }))
@@ -1705,9 +1764,42 @@ fn is_inside_global_or_editor_dir(home: &Path, dir: &Path) -> bool {
     false
 }
 
-/// Returns `Ok(())` only if `artifact_name` inside `project_dir` contains zero git-tracked files.
+fn has_nested_git(artifact_dir: &Path) -> AppResult<bool> {
+    if !artifact_dir.exists() {
+        return Ok(false);
+    }
+    const MAX_SCAN: usize = 50_000;
+    for (idx, ent) in WalkDir::new(artifact_dir)
+        .follow_links(false)
+        .skip_hidden(false)
+        .into_iter()
+        .enumerate()
+    {
+        if idx >= MAX_SCAN {
+            // Fail closed if we cannot finish checking for nested repositories.
+            return Ok(true);
+        }
+        let Ok(e) = ent else {
+            return Ok(true);
+        };
+        if e.file_name == ".git" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Returns `Ok(())` only if `artifact_name` inside `project_dir` contains zero nested `.git`
+/// entries and zero git-tracked files.
 /// Fails closed if `project_dir` is inside a git repository and `git` fails or times out.
 fn check_git_tracked_files(project_dir: &Path, artifact_name: &str) -> AppResult<()> {
+    let artifact_path = project_dir.join(artifact_name);
+    if has_nested_git(&artifact_path)? {
+        return Err(AppError::GitTrackedFiles(format!(
+            "{} (contains nested .git repository or could not be scanned)",
+            artifact_path.display()
+        )));
+    }
     let in_git = project_dir.ancestors().any(|anc| anc.join(".git").exists());
     if !in_git {
         return Ok(());
@@ -2154,5 +2246,39 @@ mod tests {
             compute_vram_fit(30 * gib, Some(8 * gib), 16 * gib)["status"],
             "too_large"
         );
+    }
+
+    #[test]
+    fn graveyard_refuses_removed_marker_and_nested_git() {
+        let (home, _data, svc) = make_service();
+        let proj = home.path().join("projects/app");
+        let nm = proj.join("node_modules");
+        fs::create_dir_all(nm.join("pkg")).unwrap();
+        fs::write(proj.join("package.json"), b"{}").unwrap();
+        fs::write(nm.join("pkg/index.js"), vec![1u8; 600 * 1024]).unwrap();
+
+        let scan = svc.scan_graveyard();
+        let aid = scan["projects"][0]["artifacts"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let dry = svc
+            .clean_graveyard(std::slice::from_ref(&aid), true, None)
+            .unwrap();
+        let pid = dry["previewId"].as_str().unwrap().to_string();
+
+        // Removing the marker after preview must refuse deletion.
+        fs::remove_file(proj.join("package.json")).unwrap();
+        let res = svc
+            .clean_graveyard(std::slice::from_ref(&aid), false, Some(&pid))
+            .unwrap();
+        assert_eq!(res["cleanedCount"], 0);
+        assert!(!res["errors"].as_array().unwrap().is_empty());
+        assert!(nm.exists());
+
+        // Restore marker and plant a nested .git inside node_modules.
+        fs::write(proj.join("package.json"), b"{}").unwrap();
+        fs::create_dir_all(nm.join("pkg/.git")).unwrap();
+        assert!(check_git_tracked_files(&proj, "node_modules").is_err());
     }
 }

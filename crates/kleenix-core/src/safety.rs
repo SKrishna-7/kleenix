@@ -186,6 +186,8 @@ pub struct DeleteOutcome {
     pub bytes_freed: u64,
     pub entries_removed: u64,
     pub mode: DeleteMode,
+    #[serde(default)]
+    pub skipped_paths: Vec<String>,
 }
 
 /// Centralized safety policy with **no blanket `$HOME` deletion root**.
@@ -460,10 +462,7 @@ impl SafetyPolicy {
             }
             let dir_fd = open_dir_nofollow(None, allowed_root.as_os_str())
                 .map_err(|e| map_rustix_err(e, allowed_root))?;
-            let root_stat = rustix::fs::fstat(&dir_fd).map_err(|e| map_rustix_err(e, path))?;
-            if root_stat.st_dev != root_dev || !is_dir_mode(root_stat.st_mode) {
-                return Err(AppError::ItemChanged(path.display().to_string()));
-            }
+            let root_stat = verify_opened_root(&dir_fd, &root_meta, allowed_root)?;
             if let Some(uid) = require_uid {
                 if root_stat.st_uid != uid {
                     return Err(AppError::PermissionDenied(path.display().to_string()));
@@ -480,10 +479,12 @@ impl SafetyPolicy {
                         collect_entry_names(&dir_fd).map_err(|e| map_rustix_err(e, path))?;
                     let mut bytes = 0u64;
                     let mut entries = 0u64;
+                    let mut skipped = Vec::new();
                     for raw_name in names {
                         let os_name = os_str_from_bytes(&raw_name);
                         let child_path = allowed_root.join(os_name);
                         if self.check_not_blocked(&child_path).is_err() {
+                            skipped.push(child_path.display().to_string());
                             continue;
                         }
                         let st = match statat(&dir_fd, os_name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -492,10 +493,12 @@ impl SafetyPolicy {
                             Err(e) => return Err(map_rustix_err(e, &child_path)),
                         };
                         if is_symlink_mode(st.st_mode) || st.st_dev != root_dev {
+                            skipped.push(child_path.display().to_string());
                             continue;
                         }
                         if let Some(uid) = require_uid {
                             if st.st_uid != uid {
+                                skipped.push(child_path.display().to_string());
                                 continue;
                             }
                         }
@@ -519,15 +522,18 @@ impl SafetyPolicy {
                         bytes_freed: bytes,
                         entries_removed: entries,
                         mode,
+                        skipped_paths: skipped,
                     })
                 }
                 DeleteMode::Permanent => {
-                    let (bytes, entries) = remove_dir_contents_at(&dir_fd, root_dev, path)?;
+                    let (bytes, entries, skipped) =
+                        remove_dir_contents_at(self, &dir_fd, root_dev, require_uid, path)?;
                     Ok(DeleteOutcome {
                         path: path.display().to_string(),
                         bytes_freed: bytes,
                         entries_removed: entries,
                         mode,
+                        skipped_paths: skipped,
                     })
                 }
             };
@@ -550,6 +556,7 @@ impl SafetyPolicy {
 
         let mut dir_fd = open_dir_nofollow(None, allowed_root.as_os_str())
             .map_err(|e| map_rustix_err(e, allowed_root))?;
+        let _ = verify_opened_root(&dir_fd, &root_meta, allowed_root)?;
 
         let mut cur_path = allowed_root.to_path_buf();
         for seg in comps {
@@ -608,15 +615,17 @@ impl SafetyPolicy {
                     bytes_freed: bytes,
                     entries_removed: entries,
                     mode,
+                    skipped_paths: Vec::new(),
                 })
             }
             DeleteMode::Permanent => {
                 if target_is_dir {
                     let sub_fd = open_dir_nofollow(Some(&dir_fd), target_name)
                         .map_err(|e| map_rustix_err(e, path))?;
-                    let (mut bytes, mut entries) = remove_dir_contents_at(&sub_fd, root_dev, path)?;
+                    let (mut bytes, mut entries, skipped) =
+                        remove_dir_contents_at(self, &sub_fd, root_dev, require_uid, path)?;
                     drop(sub_fd);
-                    if !keep_dir_root {
+                    if !keep_dir_root && skipped.is_empty() {
                         unlinkat(&dir_fd, target_name, AtFlags::REMOVEDIR)
                             .map_err(|e| map_rustix_err(e, path))?;
                         bytes = bytes.saturating_add(allocated_bytes(
@@ -630,6 +639,7 @@ impl SafetyPolicy {
                         bytes_freed: bytes,
                         entries_removed: entries,
                         mode,
+                        skipped_paths: skipped,
                     })
                 } else {
                     let bytes = allocated_bytes(target_stat.st_blocks, target_stat.st_size);
@@ -640,6 +650,7 @@ impl SafetyPolicy {
                         bytes_freed: bytes,
                         entries_removed: 1,
                         mode,
+                        skipped_paths: Vec::new(),
                     })
                 }
             }
@@ -718,18 +729,42 @@ fn os_str_from_bytes(b: &[u8]) -> &std::ffi::OsStr {
     std::ffi::OsStr::from_bytes(b)
 }
 
+fn verify_opened_root(
+    dir_fd: &OwnedFd,
+    root_meta: &std::fs::Metadata,
+    allowed_root: &Path,
+) -> AppResult<rustix::fs::Stat> {
+    let root_stat = rustix::fs::fstat(dir_fd).map_err(|e| map_rustix_err(e, allowed_root))?;
+    if root_stat.st_dev != root_meta.dev()
+        || root_stat.st_ino != root_meta.ino()
+        || !is_dir_mode(root_stat.st_mode)
+    {
+        return Err(AppError::ItemChanged(allowed_root.display().to_string()));
+    }
+    Ok(root_stat)
+}
+
 fn remove_dir_contents_at(
+    policy: &SafetyPolicy,
     dir_fd: &OwnedFd,
     root_dev: u64,
+    require_uid: Option<u32>,
     display_path: &Path,
-) -> AppResult<(u64, u64)> {
+) -> AppResult<(u64, u64, Vec<String>)> {
     let names = collect_entry_names(dir_fd).map_err(|e| map_rustix_err(e, display_path))?;
     let mut bytes_freed = 0u64;
     let mut entries_removed = 0u64;
+    let mut skipped = Vec::new();
 
     for raw_name in names {
         let os_name = os_str_from_bytes(&raw_name);
         let child_path = display_path.join(os_name);
+
+        if policy.check_not_blocked(&child_path).is_err() {
+            skipped.push(child_path.display().to_string());
+            continue;
+        }
+
         let st = match statat(dir_fd, os_name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(s) => s,
             Err(rustix::io::Errno::NOENT) => continue,
@@ -738,6 +773,13 @@ fn remove_dir_contents_at(
 
         if st.st_dev != root_dev {
             return Err(AppError::MountBoundary(child_path.display().to_string()));
+        }
+
+        if let Some(uid) = require_uid {
+            if st.st_uid != uid {
+                skipped.push(child_path.display().to_string());
+                continue;
+            }
         }
 
         // Unlink ONLY the symlink itself; never follow it.
@@ -751,14 +793,19 @@ fn remove_dir_contents_at(
         if is_dir_mode(st.st_mode) {
             let sub_fd = open_dir_nofollow(Some(dir_fd), os_name)
                 .map_err(|e| map_rustix_err(e, &child_path))?;
-            let (b, c) = remove_dir_contents_at(&sub_fd, root_dev, &child_path)?;
+            let (b, c, child_skipped) =
+                remove_dir_contents_at(policy, &sub_fd, root_dev, require_uid, &child_path)?;
             drop(sub_fd);
-            unlinkat(dir_fd, os_name, AtFlags::REMOVEDIR)
-                .map_err(|e| map_rustix_err(e, &child_path))?;
-            bytes_freed = bytes_freed
-                .saturating_add(b)
-                .saturating_add(allocated_bytes(st.st_blocks, st.st_size));
-            entries_removed = entries_removed.saturating_add(c).saturating_add(1);
+            bytes_freed = bytes_freed.saturating_add(b);
+            entries_removed = entries_removed.saturating_add(c);
+            if child_skipped.is_empty() {
+                unlinkat(dir_fd, os_name, AtFlags::REMOVEDIR)
+                    .map_err(|e| map_rustix_err(e, &child_path))?;
+                bytes_freed = bytes_freed.saturating_add(allocated_bytes(st.st_blocks, st.st_size));
+                entries_removed = entries_removed.saturating_add(1);
+            } else {
+                skipped.extend(child_skipped);
+            }
         } else {
             unlinkat(dir_fd, os_name, AtFlags::empty())
                 .map_err(|e| map_rustix_err(e, &child_path))?;
@@ -767,7 +814,7 @@ fn remove_dir_contents_at(
         }
     }
 
-    Ok((bytes_freed, entries_removed))
+    Ok((bytes_freed, entries_removed, skipped))
 }
 
 fn measure_dir_at(
@@ -1079,5 +1126,62 @@ mod tests {
             .unwrap();
         assert!(outcome.entries_removed >= 2);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn skips_and_reports_nested_blocked_and_foreign_uid_entries() {
+        let (home, _data, policy) = test_policy();
+        let root = home.path().join("cache");
+        let target = root.join("sub");
+        std::fs::create_dir_all(target.join("inner")).unwrap();
+        let safe_file = target.join("disposable.tmp");
+        let env_file = target.join("inner/.env");
+        std::fs::write(&safe_file, b"temp").unwrap();
+        std::fs::write(&env_file, b"SECRET=1").unwrap();
+
+        let id = FileIdentity::from_path_nofollow(&target).unwrap();
+        let outcome = policy
+            .safe_delete_under(&target, &root, id, DeleteMode::Permanent, false, None)
+            .unwrap();
+        assert!(!safe_file.exists(), "safe sibling should be removed");
+        assert!(env_file.exists(), "nested .env must be kept");
+        assert!(
+            target.join("inner").exists(),
+            "non-empty parent must be kept"
+        );
+        assert!(target.exists(), "non-empty target must be kept");
+        assert_eq!(outcome.skipped_paths.len(), 1);
+        assert!(outcome.skipped_paths[0].ends_with(".env"));
+
+        // Direct call to remove_dir_contents_at verifies nested require_uid skipping too.
+        let uid_dir = root.join("uid_test");
+        std::fs::create_dir_all(uid_dir.join("nested")).unwrap();
+        let nested_file = uid_dir.join("nested/other.tmp");
+        std::fs::write(&nested_file, b"x").unwrap();
+        let dir_fd = open_dir_nofollow(None, uid_dir.as_os_str()).unwrap();
+        let root_dev = std::fs::symlink_metadata(&uid_dir).unwrap().dev();
+        let wrong_uid = nix::unistd::Uid::current().as_raw().wrapping_add(1);
+        let (_, removed, skipped) =
+            remove_dir_contents_at(&policy, &dir_fd, root_dev, Some(wrong_uid), &uid_dir).unwrap();
+        assert_eq!(removed, 0);
+        assert_eq!(skipped.len(), 1);
+        assert!(nested_file.exists());
+    }
+
+    #[test]
+    fn verify_opened_root_rejects_swapped_inode() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+
+        let meta_a = std::fs::symlink_metadata(&a).unwrap();
+        let fd_a = open_dir_nofollow(None, a.as_os_str()).unwrap();
+        assert!(verify_opened_root(&fd_a, &meta_a, &a).is_ok());
+
+        let meta_b = std::fs::symlink_metadata(&b).unwrap();
+        let err = verify_opened_root(&fd_a, &meta_b, &a);
+        assert!(matches!(err, Err(AppError::ItemChanged(_))));
     }
 }

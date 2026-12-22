@@ -74,16 +74,32 @@ pub fn validate_admin_secret(raw: &str) -> Result<[u8; 32], String> {
     }
     let lower = trimmed.to_lowercase();
     for weak in [
-        "password", "changeme", "default", "secret", "admin", "kleenix",
+        "password", "changeme", "default", "secret", "admin", "kleenix", "123456", "qwerty",
     ] {
         if lower == weak {
             return Err("ADMIN_SECRET uses a weak/default value.".to_string());
         }
+        let stripped = lower.replace(weak, "");
+        let remaining_unique: HashSet<char> = stripped
+            .chars()
+            .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '_' | '.'))
+            .collect();
+        if stripped.len() < lower.len() && remaining_unique.len() < 4 {
+            return Err("ADMIN_SECRET relies too heavily on a common weak word.".to_string());
+        }
+    }
+    for period in 1..=(trimmed.len() / 2) {
+        if trimmed.len().is_multiple_of(period) {
+            let chunk = &trimmed[..period];
+            if chunk.repeat(trimmed.len() / period) == trimmed {
+                return Err("ADMIN_SECRET is a simple repeated pattern.".to_string());
+            }
+        }
     }
     let unique_chars: HashSet<char> = trimmed.chars().collect();
-    if unique_chars.len() < 6 {
+    if unique_chars.len() < 8 {
         return Err(
-            "ADMIN_SECRET has too little variety (at least 6 distinct characters required)."
+            "ADMIN_SECRET has too little variety (at least 8 distinct characters required)."
                 .to_string(),
         );
     }

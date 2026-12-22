@@ -643,11 +643,15 @@ fn install_panic_hook() {
         let bt = std::backtrace::Backtrace::force_capture();
         let entry = format!("[{ts}] PANIC at {loc}: {msg}\n{bt}\n---\n");
         eprintln!("{entry}");
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&panic_path)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut f) = opts.open(&panic_path) {
+            kleenix_core::config::set_private_file_perms(&panic_path);
             use std::io::Write;
             let _ = f.write_all(entry.as_bytes());
             let _ = f.flush();
