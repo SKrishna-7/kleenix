@@ -802,9 +802,11 @@ impl SystemScanner {
             None,
         ) {
             Ok(outcome) => {
-                let _ = self.db.with_conn(|c| {
+                if let Err(err) = self.db.with_conn(|c| {
                     c.execute("DELETE FROM sys_files WHERE id = ?", params![file_id])
-                });
+                }) {
+                    tracing::warn!(error = %err, file_id = file_id, "failed to remove trashed file row from scan index");
+                }
                 self.db.log_deletion(
                     "system.trash",
                     Some(&id_str),
@@ -1546,5 +1548,78 @@ mod tests {
             );
             assert!(p.exists(), "{rel} must stay untouched");
         }
+    }
+
+    #[test]
+    fn scan_persists_hard_links_once_and_non_utf8_files() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let (home, _data, scanner) = make_scanner();
+        let root = home.path().join("scan_root");
+        fs::create_dir(&root).unwrap();
+        let orig = root.join("orig.bin");
+        let link = root.join("hardlink.bin");
+        fs::write(&orig, vec![0u8; 64 * 1024]).unwrap();
+        fs::hard_link(&orig, &link).unwrap();
+
+        let odd = root.join(OsString::from_vec(vec![
+            b'o', b'd', b'd', 0xff, b'.', b't', b'x', b't',
+        ]));
+        fs::write(&odd, b"hi").unwrap();
+
+        let root_dev = fs::symlink_metadata(&root).unwrap().dev();
+        let scan_id = "test-scan-hl".to_string();
+        scanner
+            .db
+            .with_conn(|c| {
+                c.execute(
+                    "INSERT INTO sys_scans (id, root_path, status, started_at) VALUES (?, ?, 'running', '2026-01-01T00:00:00Z')",
+                    params![scan_id, root.to_string_lossy().to_string()],
+                )
+            })
+            .unwrap();
+
+        scanner.run_scan_parallel(scan_id.clone(), root, root_dev, false, HashSet::new());
+
+        let (files_scanned, status): (i64, String) = scanner
+            .db
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT files_scanned, status FROM sys_scans WHERE id = ?",
+                    params![scan_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(status, "completed");
+        assert_eq!(files_scanned, 3);
+
+        let total_big: i64 = scanner
+            .db
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM sys_files WHERE scan_id = ? AND size_bytes = ?",
+                    params![scan_id, 64 * 1024_i64],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(total_big, 2);
+
+        let nonzero_alloc_big: i64 = scanner
+            .db
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM sys_files WHERE scan_id = ? AND size_bytes = ? AND allocated_bytes > 0",
+                    params![scan_id, 64 * 1024_i64],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            nonzero_alloc_big, 1,
+            "hard link allocated space must be counted once"
+        );
     }
 }

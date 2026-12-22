@@ -76,8 +76,10 @@ export async function apiFetch(rawUrl, options = {}) {
       });
     }
 
-    // Junk cleaner (ID-only + preview-bound!)
+    // Junk cleaner (ID-only + preview-bound + cancelable!)
     if (path === '/api/cleaner/last') return await invoke('cleaner_last');
+    if (path === '/api/cleaner/status') return await invoke('cleaner_status');
+    if (path === '/api/cleaner/cancel' && method === 'POST') return await invoke('cleaner_cancel');
     if (path === '/api/cleaner/scan' && method === 'POST') return await invoke('cleaner_scan');
     if (path === '/api/cleaner/clean' && method === 'POST') {
       return await invoke('cleaner_clean', {

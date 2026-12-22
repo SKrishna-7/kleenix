@@ -188,6 +188,7 @@ export default function GraveyardPage({ toast }) {
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+                {scan?.truncated && <Badge tone="warning">Partial scan (limit reached)</Badge>}
                 <Badge tone="success"><ShieldCheck className="w-3 h-3" /> Source &amp; .git Safe</Badge>
                 <Button
                   variant="danger"

@@ -250,10 +250,10 @@ impl Database {
     fn seed_defaults(&self) -> AppResult<()> {
         let now = Utc::now().to_rfc3339();
         if self.get_setting("workspace_name").is_none() {
-            self.set_setting("workspace_name", &json!("My Linux PC"));
+            self.set_setting("workspace_name", &json!("My Linux PC"))?;
         }
         if self.get_setting("telemetry_interval_ms").is_none() {
-            self.set_setting("telemetry_interval_ms", &json!(3000));
+            self.set_setting("telemetry_interval_ms", &json!(3000))?;
         }
 
         let rule_count: i64 = self.with_conn(|conn| {
@@ -266,7 +266,7 @@ impl Database {
                 ("Disk Almost Full", "disk_percent", ">", 90.0, "critical"),
                 ("Sustained CPU Spike", "cpu_percent", ">", 95.0, "warning"),
             ];
-            let _ = self.with_conn(|conn| {
+            self.with_conn(|conn| {
                 for (name, metric, op, threshold, sev) in defaults {
                     conn.execute(
                         "INSERT INTO alert_rules (id, name, metric, operator, threshold, severity, enabled, created_at)
@@ -275,7 +275,7 @@ impl Database {
                     )?;
                 }
                 Ok(())
-            });
+            })?;
         }
         Ok(())
     }
@@ -310,15 +310,16 @@ impl Database {
         }
     }
 
-    pub fn set_setting(&self, key: &str, value: &Value) {
+    pub fn set_setting(&self, key: &str, value: &Value) -> AppResult<()> {
         let encoded = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
-        let _ = self.with_conn(|conn| {
+        self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO settings (key, value) VALUES (?, ?)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 params![key, encoded],
             )
-        });
+        })?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -344,7 +345,7 @@ impl Database {
             reason = reason.unwrap_or(""),
             "deletion event"
         );
-        let _ = self.with_conn(|conn| {
+        if let Err(err) = self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO deletion_logs (action, item_id, path, bytes_expected, bytes_freed, mode, result, reason, created_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -360,7 +361,9 @@ impl Database {
                     now
                 ],
             )
-        });
+        }) {
+            tracing::error!(error = %err, action = action, path = path, "failed to write deletion log entry");
+        }
     }
 }
 
@@ -410,6 +413,39 @@ mod tests {
         assert!(
             has_alloc,
             "allocated_bytes column must be added by migration"
+        );
+    }
+
+    #[test]
+    fn marks_stale_running_scans_as_interrupted_and_roundtrips_settings() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("recover.db");
+        {
+            let db = Database::open(&db_path).unwrap();
+            db.with_conn(|c| {
+                c.execute(
+                    "INSERT INTO sys_scans (id, root_path, status, started_at) VALUES ('stale-1', '/', 'running', '2026-01-01T00:00:00Z')",
+                    [],
+                )
+            })
+            .unwrap();
+            db.set_setting("workspace_name", &json!("Dev Box")).unwrap();
+        }
+        let reopened = Database::open(&db_path).unwrap();
+        let (status, note): (String, String) = reopened
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT status, note FROM sys_scans WHERE id = 'stale-1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(status, "interrupted");
+        assert!(!note.is_empty());
+        assert_eq!(
+            reopened.get_setting_string("workspace_name", "fallback"),
+            "Dev Box"
         );
     }
 }

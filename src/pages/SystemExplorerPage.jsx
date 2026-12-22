@@ -356,6 +356,7 @@ export default function SystemExplorerPage({ telemetry, toast }) {
                 <strong>{Number(overview.scan.dirs_scanned).toLocaleString()}</strong> folders •{' '}
                 <strong>{formatBytes(overview.scan.total_bytes)}</strong> tallied in {(overview.scan.elapsed_ms / 1000).toFixed(1)}s
               </span>
+              {overview.scan.truncated && <Badge tone="warning">Partial scan (cap reached)</Badge>}
               {overview.scan.note && <Badge tone="warning">{overview.scan.note}</Badge>}
             </div>
             {rootMount && (

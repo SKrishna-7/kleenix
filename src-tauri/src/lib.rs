@@ -33,12 +33,16 @@ fn get_app_info(engine: State<'_, KleenixEngine>) -> Value {
 #[tauri::command]
 fn save_settings(engine: State<'_, KleenixEngine>, settings: Value) -> Result<Value, String> {
     if let Some(v) = settings.get("workspaceName").and_then(Value::as_str) {
-        engine.db.set_setting("workspace_name", &json!(v.trim()));
+        engine
+            .db
+            .set_setting("workspace_name", &json!(v.trim()))
+            .map_err(err_str)?;
     }
     if let Some(v) = settings.get("telemetryIntervalMs").and_then(Value::as_i64) {
         engine
             .db
-            .set_setting("telemetry_interval_ms", &json!(v.clamp(2000, 15000)));
+            .set_setting("telemetry_interval_ms", &json!(v.clamp(2000, 15000)))
+            .map_err(err_str)?;
     }
     Ok(json!({ "ok": true }))
 }
@@ -274,6 +278,17 @@ fn cleaner_last(engine: State<'_, KleenixEngine>) -> Value {
 }
 
 #[tauri::command]
+fn cleaner_status(engine: State<'_, KleenixEngine>) -> Value {
+    engine.cleaner.status()
+}
+
+#[tauri::command]
+fn cleaner_cancel(engine: State<'_, KleenixEngine>) -> Value {
+    engine.cleaner.cancel();
+    json!({ "ok": true })
+}
+
+#[tauri::command]
 async fn cleaner_scan(engine: State<'_, KleenixEngine>) -> Result<Value, String> {
     let cleaner = engine.cleaner.clone();
     let running = engine.telemetry.running_process_names();
@@ -420,67 +435,84 @@ fn alerts_list(engine: State<'_, KleenixEngine>) -> Value {
 }
 
 #[tauri::command]
-fn alert_ack(engine: State<'_, KleenixEngine>, id: String) -> Value {
-    let _ = engine.db.with_conn(|c| {
-        c.execute(
-            "UPDATE alerts SET status = 'acknowledged' WHERE id = ?",
-            params![id],
-        )
-    });
-    json!({ "ok": true })
+fn alert_ack(engine: State<'_, KleenixEngine>, id: String) -> Result<Value, String> {
+    engine
+        .db
+        .with_conn(|c| {
+            c.execute(
+                "UPDATE alerts SET status = 'acknowledged' WHERE id = ?",
+                params![id],
+            )
+        })
+        .map_err(err_str)?;
+    Ok(json!({ "ok": true }))
 }
 
 #[tauri::command]
-fn alert_resolve(engine: State<'_, KleenixEngine>, id: String) -> Value {
+fn alert_resolve(engine: State<'_, KleenixEngine>, id: String) -> Result<Value, String> {
     let now = Utc::now().to_rfc3339();
-    let _ = engine.db.with_conn(|c| {
-        c.execute(
-            "UPDATE alerts SET status = 'resolved', resolved_at = ? WHERE id = ?",
-            params![now, id],
-        )
-    });
-    json!({ "ok": true })
+    engine
+        .db
+        .with_conn(|c| {
+            c.execute(
+                "UPDATE alerts SET status = 'resolved', resolved_at = ? WHERE id = ?",
+                params![now, id],
+            )
+        })
+        .map_err(err_str)?;
+    Ok(json!({ "ok": true }))
 }
 
 #[tauri::command]
-fn alert_rule_create(engine: State<'_, KleenixEngine>, rule: Value) -> Value {
+fn alert_rule_create(engine: State<'_, KleenixEngine>, rule: Value) -> Result<Value, String> {
     let id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
-    let _ = engine.db.with_conn(|c| {
-        c.execute(
-            "INSERT INTO alert_rules (id, name, metric, operator, threshold, severity, enabled, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
-            params![
-                id,
-                rule["name"].as_str().unwrap_or("Alert Rule"),
-                rule["metric"].as_str().unwrap_or("ram_percent"),
-                rule["operator"].as_str().unwrap_or(">"),
-                rule["threshold"].as_f64().unwrap_or(90.0),
-                rule["severity"].as_str().unwrap_or("warning"),
-                now,
-            ],
-        )
-    });
-    json!({ "ok": true, "id": id })
-}
-
-#[tauri::command]
-fn alert_rule_toggle(engine: State<'_, KleenixEngine>, id: String, enabled: bool) -> Value {
-    let _ = engine.db.with_conn(|c| {
-        c.execute(
-            "UPDATE alert_rules SET enabled = ? WHERE id = ?",
-            params![i64::from(enabled), id],
-        )
-    });
-    json!({ "ok": true })
-}
-
-#[tauri::command]
-fn alert_rule_delete(engine: State<'_, KleenixEngine>, id: String) -> Value {
-    let _ = engine
+    engine
         .db
-        .with_conn(|c| c.execute("DELETE FROM alert_rules WHERE id = ?", params![id]));
-    json!({ "ok": true })
+        .with_conn(|c| {
+            c.execute(
+                "INSERT INTO alert_rules (id, name, metric, operator, threshold, severity, enabled, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
+                params![
+                    id,
+                    rule["name"].as_str().unwrap_or("Alert Rule"),
+                    rule["metric"].as_str().unwrap_or("ram_percent"),
+                    rule["operator"].as_str().unwrap_or(">"),
+                    rule["threshold"].as_f64().unwrap_or(90.0),
+                    rule["severity"].as_str().unwrap_or("warning"),
+                    now,
+                ],
+            )
+        })
+        .map_err(err_str)?;
+    Ok(json!({ "ok": true, "id": id }))
+}
+
+#[tauri::command]
+fn alert_rule_toggle(
+    engine: State<'_, KleenixEngine>,
+    id: String,
+    enabled: bool,
+) -> Result<Value, String> {
+    engine
+        .db
+        .with_conn(|c| {
+            c.execute(
+                "UPDATE alert_rules SET enabled = ? WHERE id = ?",
+                params![i64::from(enabled), id],
+            )
+        })
+        .map_err(err_str)?;
+    Ok(json!({ "ok": true }))
+}
+
+#[tauri::command]
+fn alert_rule_delete(engine: State<'_, KleenixEngine>, id: String) -> Result<Value, String> {
+    engine
+        .db
+        .with_conn(|c| c.execute("DELETE FROM alert_rules WHERE id = ?", params![id]))
+        .map_err(err_str)?;
+    Ok(json!({ "ok": true }))
 }
 
 // ---------- DELETION LOG ----------
@@ -657,6 +689,8 @@ pub fn run() {
             system_trash_file,
             system_duplicates_scan,
             cleaner_last,
+            cleaner_status,
+            cleaner_cancel,
             cleaner_scan,
             cleaner_clean,
             models_list,

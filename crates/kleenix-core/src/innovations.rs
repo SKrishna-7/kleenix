@@ -2043,4 +2043,76 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn graveyard_refuses_git_tracked_file_added_after_preview() {
+        let (home, _data, svc) = make_service();
+        let repo = home.path().join("projects/late-tracked");
+        let nm = repo.join("node_modules");
+        fs::create_dir_all(&nm).unwrap();
+        fs::write(repo.join("package.json"), b"{}").unwrap();
+        fs::write(nm.join("keep.js"), vec![7u8; 600 * 1024]).unwrap();
+
+        let Ok(out) = Command::new("git")
+            .args(["init"])
+            .current_dir(&repo)
+            .output()
+        else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+
+        let scan = svc.scan_graveyard();
+        let proj = scan["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "late-tracked")
+            .unwrap();
+        let art_id = proj["artifacts"][0]["id"].as_str().unwrap().to_string();
+        let dry = svc
+            .clean_graveyard(std::slice::from_ref(&art_id), true, None)
+            .unwrap();
+        let pid = dry["previewId"].as_str().unwrap().to_string();
+
+        // Now git-track the file AFTER preview was generated
+        let _ = Command::new("git")
+            .args(["add", "-f", "node_modules/keep.js"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+
+        let res = svc
+            .clean_graveyard(std::slice::from_ref(&art_id), false, Some(&pid))
+            .unwrap();
+        assert_eq!(res["cleanedCount"], 0);
+        assert!(!res["errors"].as_array().unwrap().is_empty());
+        assert!(
+            nm.join("keep.js").exists(),
+            "git-tracked file added after preview must remain intact"
+        );
+    }
+
+    #[test]
+    fn trash_model_refuses_preview_mismatch_and_replay() {
+        let (home, _data, svc) = make_service();
+        let hub = home.path().join(".cache/huggingface/hub");
+        let repo = hub.join("models--org--demo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("weights.bin"), vec![1u8; 16 * 1024]).unwrap();
+
+        let report = svc.ai_models_report();
+        let id = report["models"][0]["id"].as_str().unwrap().to_string();
+        let dry = svc.trash_model(&id, true, None).unwrap();
+        let pid = dry["previewId"].as_str().unwrap().to_string();
+
+        let mismatch = svc.trash_model("other-id", false, Some(&pid));
+        assert!(matches!(mismatch, Err(AppError::PreviewMismatch)));
+        // Preview was consumed, so replay must require a new preview
+        let replay = svc.trash_model(&id, false, Some(&pid));
+        assert!(matches!(replay, Err(AppError::PreviewRequired)));
+        assert!(repo.exists());
+    }
 }

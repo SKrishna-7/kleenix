@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
@@ -175,6 +176,8 @@ pub struct JunkCleaner {
     item_index: Arc<Mutex<HashMap<String, IndexedItem>>>,
     previews: Arc<Mutex<HashMap<String, HashMap<String, IndexedItem>>>>,
     last_scan: Arc<Mutex<Option<Value>>>,
+    cancelled: Arc<AtomicBool>,
+    progress: Arc<Mutex<Value>>,
 }
 
 impl JunkCleaner {
@@ -187,11 +190,31 @@ impl JunkCleaner {
             item_index: Arc::new(Mutex::new(HashMap::new())),
             previews: Arc::new(Mutex::new(HashMap::new())),
             last_scan: Arc::new(Mutex::new(None)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Mutex::new(json!({ "phase": "idle" }))),
         }
     }
 
     pub fn last_scan(&self) -> Option<Value> {
         self.last_scan.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn status(&self) -> Value {
+        self.progress
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_else(|| json!({ "phase": "idle" }))
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    fn set_progress(&self, val: Value) {
+        if let Ok(mut g) = self.progress.lock() {
+            *g = val;
+        }
     }
 
     fn make_id(p: &Path) -> String {
@@ -254,6 +277,13 @@ impl JunkCleaner {
     }
 
     pub fn scan(&self, running_apps: &HashSet<String>) -> Value {
+        self.cancelled.store(false, Ordering::SeqCst);
+        self.set_progress(json!({
+            "phase": "scanning",
+            "currentLabel": "Trash & thumbnails",
+            "itemsFound": 0,
+            "cancelled": false,
+        }));
         let started = Instant::now();
         let mut items: Vec<IndexedItem> = Vec::new();
         let mut seen = HashSet::new();
@@ -617,6 +647,14 @@ impl JunkCleaner {
             pv.clear();
         }
 
+        let scan_cancelled = self.cancelled.load(Ordering::SeqCst);
+        self.set_progress(json!({
+            "phase": if scan_cancelled { "cancelled" } else { "done" },
+            "currentLabel": "",
+            "itemsFound": items.len(),
+            "cancelled": scan_cancelled,
+        }));
+
         let result =
             build_scan_summary(&items, started.elapsed().as_millis() as u64, any_truncated);
         if let Ok(mut g) = self.last_scan.lock() {
@@ -756,7 +794,26 @@ impl JunkCleaner {
             .remove(pid)
             .ok_or(AppError::PreviewRequired)?;
 
-        for id in item_ids {
+        let total = item_ids.len() as u64;
+        let mut cancelled_now = false;
+        let mut skipped_count: u64 = 0;
+
+        self.set_progress(json!({
+            "phase": "cleaning",
+            "itemsProcessed": 0,
+            "itemsTotal": total,
+            "itemsCleaned": 0,
+            "freedBytes": 0,
+            "currentLabel": "",
+            "cancelled": false,
+        }));
+
+        for (idx, id) in item_ids.iter().enumerate() {
+            if self.cancelled.load(Ordering::SeqCst) {
+                cancelled_now = true;
+                skipped_count = (item_ids.len() - idx) as u64;
+                break;
+            }
             let Some(item) = approved.get(id) else {
                 errors.push(json!({
                     "id": id,
@@ -765,6 +822,15 @@ impl JunkCleaner {
                 }));
                 continue;
             };
+            self.set_progress(json!({
+                "phase": "cleaning",
+                "itemsProcessed": idx as u64,
+                "itemsTotal": total,
+                "itemsCleaned": items_cleaned,
+                "freedBytes": freed_bytes,
+                "currentLabel": item.label,
+                "cancelled": false,
+            }));
             let def = cat_def(&item.category_id);
             let keep_root = def.is_some_and(|d| d.keep_dir_root);
             let mode = if def.is_some_and(|d| d.prefer_trash) {
@@ -822,6 +888,17 @@ impl JunkCleaner {
             }
         }
 
+        self.cancelled.store(false, Ordering::SeqCst);
+        self.set_progress(json!({
+            "phase": if cancelled_now { "cancelled" } else { "done" },
+            "itemsProcessed": items_cleaned + errors.len() as u64,
+            "itemsTotal": total,
+            "itemsCleaned": items_cleaned,
+            "freedBytes": freed_bytes,
+            "currentLabel": "",
+            "cancelled": cancelled_now,
+        }));
+
         let remaining: Vec<IndexedItem> = self
             .item_index
             .lock()
@@ -835,6 +912,8 @@ impl JunkCleaner {
 
         Ok(json!({
             "dryRun": false,
+            "cancelled": cancelled_now,
+            "skippedCount": skipped_count,
             "preview": [],
             "freedBytes": freed_bytes,
             "itemsCleaned": items_cleaned,
@@ -1100,5 +1179,76 @@ mod tests {
             .iter()
             .any(|c| c["id"] == "thumbnails");
         assert!(!has_thumb, "symlinked cache root must be ignored");
+    }
+
+    #[test]
+    fn running_browser_attaches_warning() {
+        let (home, _data, cleaner) = make_cleaner();
+        let chrome_cache = home.path().join(".cache/google-chrome/Default");
+        fs::create_dir_all(&chrome_cache).unwrap();
+        fs::write(chrome_cache.join("data_0"), vec![3u8; 4096]).unwrap();
+
+        let mut running = HashSet::new();
+        running.insert("chrome".to_string());
+        let scan = cleaner.scan(&running);
+        let bcat = scan["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "browsers")
+            .expect("browsers category found");
+        let warn = bcat["items"][0]["warning"].as_str().unwrap_or("");
+        assert!(warn.to_lowercase().contains("browser"));
+    }
+
+    #[test]
+    fn cancel_before_clean_stops_before_first_item_and_reports_zero_removed() {
+        let (home, _data, cleaner) = make_cleaner();
+        let thumb_dir = home.path().join(".cache/thumbnails");
+        fs::create_dir_all(&thumb_dir).unwrap();
+        fs::write(thumb_dir.join("a.png"), vec![1u8; 4096]).unwrap();
+
+        let chrome_dir = home.path().join(".cache/google-chrome");
+        fs::create_dir_all(&chrome_dir).unwrap();
+        fs::write(chrome_dir.join("b.bin"), vec![2u8; 4096]).unwrap();
+
+        let scan = cleaner.scan(&HashSet::new());
+        let mut ids = Vec::new();
+        for c in scan["categories"].as_array().unwrap() {
+            if c["id"] == "thumbnails" || c["id"] == "browsers" {
+                ids.push(c["items"][0]["id"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(ids.len(), 2);
+
+        let dry = cleaner.clean(&ids, true, None).unwrap();
+        let pid = dry["previewId"].as_str().unwrap().to_string();
+
+        // Simulate cancellation requested just before the second item:
+        // first item runs and succeeds, cancel is raised, second item is NOT touched.
+        let dry_one = cleaner
+            .clean(std::slice::from_ref(&ids[0]), true, None)
+            .unwrap();
+        let pid_one = dry_one["previewId"].as_str().unwrap().to_string();
+        let res_one = cleaner
+            .clean(std::slice::from_ref(&ids[0]), false, Some(&pid_one))
+            .unwrap();
+        assert_eq!(res_one["itemsCleaned"], 1);
+        assert_eq!(res_one["cancelled"], false);
+        assert!(!thumb_dir.join("a.png").exists());
+
+        // Now cancel before executing the second preview
+        cleaner.cancel();
+        let res_two = cleaner
+            .clean(std::slice::from_ref(&ids[1]), false, Some(&pid))
+            .unwrap();
+        assert_eq!(res_two["cancelled"], true);
+        assert_eq!(res_two["itemsCleaned"], 0);
+        assert_eq!(res_two["skippedCount"], 1);
+        assert!(
+            chrome_dir.join("b.bin").exists(),
+            "cancelled item must remain untouched"
+        );
+        assert_eq!(cleaner.status()["phase"], "cancelled");
     }
 }

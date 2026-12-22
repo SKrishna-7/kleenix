@@ -387,7 +387,7 @@ impl TelemetryService {
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0);
 
-            let _ = self.db.with_conn(|conn| {
+            if let Err(err) = self.db.with_conn(|conn| {
                 conn.execute(
                     "INSERT INTO metrics_history (ts, ram_percent, ram_used_bytes, cpu_percent, gpu_percent, gpu_vram_percent, gpu_temp, disk_percent, disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -395,7 +395,9 @@ impl TelemetryService {
                 )?;
                 conn.execute("DELETE FROM metrics_history WHERE ts < ?", rusqlite::params![ts - 24 * 60 * 60 * 1000])?;
                 Ok(())
-            });
+            }) {
+                tracing::warn!(error = %err, "failed to persist telemetry metrics snapshot");
+            }
         }
 
         self.evaluate_alerts(&snapshot);
@@ -507,21 +509,25 @@ impl TelemetryService {
                     op,
                     threshold
                 );
-                let _ = self.db.with_conn(|conn| {
+                if let Err(err) = self.db.with_conn(|conn| {
                     conn.execute(
                         "INSERT INTO alerts (id, rule_id, severity, title, message, metric, value, threshold, status, triggered_at)
                          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)",
                         rusqlite::params![id, rule_id, severity, name, msg, metric, val, threshold, now],
                     )
-                });
+                }) {
+                    tracing::warn!(error = %err, rule_id = %rule_id, "failed to insert local alert");
+                }
             } else if !breached {
                 if let Some(aid) = active_id {
-                    let _ = self.db.with_conn(|conn| {
+                    if let Err(err) = self.db.with_conn(|conn| {
                         conn.execute(
                             "UPDATE alerts SET status = 'resolved', resolved_at = ? WHERE id = ?",
                             rusqlite::params![now, aid],
                         )
-                    });
+                    }) {
+                        tracing::warn!(error = %err, alert_id = %aid, "failed to resolve local alert");
+                    }
                 }
             }
         }

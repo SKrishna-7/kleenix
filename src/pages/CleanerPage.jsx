@@ -21,6 +21,7 @@ export default function CleanerPage({ telemetry, toast }) {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [previewData, setPreviewData] = useState(null);
   const [previewing, setPreviewing] = useState(false);
+  const [progress, setProgress] = useState(null);
   const [lastResult, setLastResult] = useState(null);
 
 
@@ -56,6 +57,9 @@ export default function CleanerPage({ telemetry, toast }) {
     setScanning(true);
     setLastResult(null);
     setPreviewData(null);
+    const poll = setInterval(() => {
+      apiFetch('/api/cleaner/status').then(setProgress).catch(() => {});
+    }, 350);
     try {
       const data = await apiFetch('/api/cleaner/scan', { method: 'POST' });
       applyScan(data);
@@ -63,6 +67,8 @@ export default function CleanerPage({ telemetry, toast }) {
     } catch (err) {
       toast(err.message, 'error');
     } finally {
+      clearInterval(poll);
+      setProgress(null);
       setScanning(false);
     }
   }
@@ -134,10 +140,22 @@ export default function CleanerPage({ telemetry, toast }) {
     }
   }
 
+  async function cancelCleaner() {
+    try {
+      await apiFetch('/api/cleaner/cancel', { method: 'POST' });
+      toast('Cancelling — will stop before the next item...', 'warning');
+    } catch {
+      // ignore
+    }
+  }
+
   async function executeClean() {
     if (!previewData?.previewId) return;
     setConfirmOpen(false);
     setCleaning(true);
+    const poll = setInterval(() => {
+      apiFetch('/api/cleaner/status').then(setProgress).catch(() => {});
+    }, 350);
     try {
       const res = await apiFetch('/api/cleaner/clean', {
         method: 'POST',
@@ -153,7 +171,9 @@ export default function CleanerPage({ telemetry, toast }) {
         setScan(res.updatedScan);
       }
       setSelected(new Set());
-      if ((res.errors || []).length > 0) {
+      if (res.cancelled) {
+        toast(`Cancelled after removing ${res.itemsCleaned} item(s) (${res.skippedCount || 0} not touched)`, 'warning');
+      } else if ((res.errors || []).length > 0) {
         toast(`Cleaned ${res.itemsCleaned} items (${res.errors.length} skipped/changed)`, 'warning');
       } else {
         toast(`Cleaned ${res.itemsCleaned} items — freed ${formatBytes(res.freedBytes)}!`);
@@ -161,6 +181,8 @@ export default function CleanerPage({ telemetry, toast }) {
     } catch (err) {
       toast(err.message, 'error');
     } finally {
+      clearInterval(poll);
+      setProgress(null);
       setCleaning(false);
     }
   }
@@ -172,29 +194,77 @@ export default function CleanerPage({ telemetry, toast }) {
       <SectionHeader
         title="Junk Finder & Disk Cleaner"
         subtitle="Safely discover and clean Linux caches, Trash, browser temp files, Python caches, Hugging Face/PyTorch caches, and stale installers."
-        actions={<Button
+        actions={
+          scanning || cleaning ? (
+            <Button variant="danger" onClick={cancelCleaner}>
+              Cancel
+            </Button>
+          ) : (
+            <Button
               variant={scan ? 'secondary' : 'primary'}
               icon={RefreshCw}
               disabled={scanning || cleaning}
               onClick={runScan}
               className={scanning ? '[&>svg]:animate-spin' : ''}
             >
-              {scanning ? 'Scanning System...' : scan ? 'Rescan Junk' : 'Scan for Junk'}
-            </Button>}
+              {scan ? 'Rescan Junk' : 'Scan for Junk'}
+            </Button>
+          )
+        }
       />
 
-      {/* Post-Clean Celebration Banner */}
+      {/* Live Cleaner Progress */}
+      {(scanning || cleaning) && progress && (
+        <div className="p-3.5 rounded-xl bg-[var(--primary-soft)] border border-indigo-200/70 dark:border-indigo-500/30 space-y-2">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-[var(--primary-text)]">
+              {progress.phase === 'cleaning'
+                ? `Cleaning ${progress.itemsProcessed || 0} / ${progress.itemsTotal || 0}${progress.currentLabel ? ` — ${progress.currentLabel}` : '...'}`
+                : `Scanning ${progress.currentLabel || 'caches'}...`}
+            </span>
+            <span className="font-mono-num text-[var(--text)]">
+              {progress.phase === 'cleaning'
+                ? `${progress.itemsCleaned || 0} removed • ${formatBytes(progress.freedBytes || 0)}`
+                : `${progress.itemsFound || 0} items found`}
+            </span>
+          </div>
+          <ProgressBar
+            value={
+              progress.phase === 'cleaning' && progress.itemsTotal
+                ? Math.min(99, Math.round(((progress.itemsProcessed || 0) / progress.itemsTotal) * 100))
+                : 35
+            }
+            height="h-1.5"
+          />
+        </div>
+      )}
+
+      {/* Post-Clean Celebration / Cancel Banner */}
       {lastResult && (
-        <div className="p-4 rounded-xl bg-[var(--success-soft)] border border-emerald-200 dark:border-emerald-500/30 flex items-start justify-between gap-3">
+        <div className={`p-4 rounded-xl border flex items-start justify-between gap-3 ${
+          lastResult.cancelled
+            ? 'bg-[var(--warning-soft)] border-amber-200 dark:border-amber-500/30'
+            : 'bg-[var(--success-soft)] border-emerald-200 dark:border-emerald-500/30'
+        }`}>
           <div className="flex items-start gap-3">
-            <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+            <CheckCircle2 className={`w-5 h-5 shrink-0 mt-0.5 ${
+              lastResult.cancelled
+                ? 'text-amber-600 dark:text-amber-400'
+                : 'text-emerald-600 dark:text-emerald-400'
+            }`} />
             <div>
-              <div className="text-sm font-semibold text-emerald-900 dark:text-emerald-100">
-                Cleaned {lastResult.itemsCleaned} item{lastResult.itemsCleaned !== 1 ? 's' : ''} — freed {formatBytes(lastResult.freedBytes)}!
+              <div className={`text-sm font-semibold ${
+                lastResult.cancelled
+                  ? 'text-amber-900 dark:text-amber-100'
+                  : 'text-emerald-900 dark:text-emerald-100'
+              }`}>
+                {lastResult.cancelled
+                  ? `Cancelled — removed ${lastResult.itemsCleaned} item${lastResult.itemsCleaned !== 1 ? 's' : ''} (${formatBytes(lastResult.freedBytes)}), stopped before ${lastResult.skippedCount || 0} remaining item(s).`
+                  : `Cleaned ${lastResult.itemsCleaned} item${lastResult.itemsCleaned !== 1 ? 's' : ''} — freed ${formatBytes(lastResult.freedBytes)}!`}
               </div>
-              <div className="text-xs text-emerald-700 dark:text-emerald-300 mt-0.5">
-                Completed in {(lastResult.durationMs / 1000).toFixed(2)}s
-                {lastResult.errors?.length > 0 ? ` • ${lastResult.errors.length} locked items skipped safely` : ''}.
+              <div className="text-xs text-[var(--text-secondary)] mt-0.5">
+                Elapsed {(lastResult.durationMs / 1000).toFixed(2)}s
+                {lastResult.errors?.length > 0 ? ` • ${lastResult.errors.length} locked/changed items skipped safely` : ''}.
               </div>
             </div>
           </div>
@@ -217,6 +287,7 @@ export default function CleanerPage({ telemetry, toast }) {
                 <span className="text-xs text-[var(--text-muted)]">
                   across {scan.totalItems} items • scanned in {(scan.durationMs / 1000).toFixed(1)}s
                 </span>
+                {scan.truncated && <Badge tone="warning">Partial scan (entry limit reached)</Badge>}
               </div>
               <div className="flex flex-wrap items-center gap-2 pt-1">
                 <Badge tone="success"><ShieldCheck className="w-3 h-3" /> Safe: {formatBytes(scan.safeBytes)}</Badge>
