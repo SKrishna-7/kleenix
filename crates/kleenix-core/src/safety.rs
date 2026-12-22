@@ -13,7 +13,8 @@ const PROTECTED_SYSTEM_ROOTS: &[&str] = &[
     "/run", "/sbin", "/snap", "/sys", "/usr", "/var/lib", "/var/run",
 ];
 
-/// Relative paths inside `$HOME` that hold credentials, keys, or browser profile data.
+/// Relative paths inside `$HOME` that hold credentials, keys, tokens, or browser/editor profiles.
+/// Used as a **second guard** on top of each feature's narrow allowed roots.
 const BLOCKED_HOME_REL: &[&str] = &[
     ".ssh",
     ".gnupg",
@@ -25,16 +26,27 @@ const BLOCKED_HOME_REL: &[&str] = &[
     ".git-credentials",
     ".docker/config.json",
     ".local/share/keyrings",
+    ".config/gcloud",
+    ".config/gh",
+    ".config/azure",
     ".config/google-chrome",
     ".config/chromium",
     ".config/BraveSoftware",
     ".config/microsoft-edge",
     ".config/Code/User",
+    ".config/VSCodium/User",
+    ".config/Cursor/User",
     ".mozilla/firefox",
     ".thunderbird",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".npmrc",
+    ".pypirc",
+    ".cache/huggingface/token",
+    ".cache/huggingface/stored_tokens",
 ];
 
-/// Sensitive filenames refused anywhere (e.g. browser credential DBs, key stores).
+/// Sensitive filenames refused anywhere (e.g. browser credential DBs, key stores, env files).
 const BLOCKED_BASENAMES: &[&str] = &[
     "Cookies",
     "Login Data",
@@ -52,14 +64,43 @@ const BLOCKED_BASENAMES: &[&str] = &[
     "id_ed25519",
     "id_ecdsa",
     "authorized_keys",
+    ".env",
+    "stored_tokens",
 ];
 
-/// Unique filesystem identity captured at scan time to defend against TOCTOU swaps.
+/// Exact directory basenames holding global tool installs or editor extensions that
+/// cleaners and Project Graveyard must never descend into or delete.
+pub const GLOBAL_OR_EDITOR_SKIP_DIRS: &[&str] = &[
+    ".nvm",
+    ".rustup",
+    ".cargo",
+    ".npm",
+    ".bun",
+    ".deno",
+    ".asdf",
+    ".pyenv",
+    ".conda",
+    ".vscode",
+    ".vscode-server",
+    ".cursor",
+    ".vscodium",
+    ".config",
+    ".local",
+    "snap",
+];
+
+/// Unique filesystem identity captured at scan/preview time to defend against TOCTOU swaps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileIdentity {
     pub dev: u64,
     pub ino: u64,
     pub is_dir: bool,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub mtime_ns: Option<i64>,
+    #[serde(default)]
+    pub uid: Option<u32>,
 }
 
 impl FileIdentity {
@@ -72,7 +113,63 @@ impl FileIdentity {
             dev: meta.dev(),
             ino: meta.ino(),
             is_dir: meta.is_dir(),
+            size_bytes: if meta.is_file() {
+                Some(meta.size())
+            } else {
+                None
+            },
+            mtime_ns: Some(
+                meta.mtime()
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(meta.mtime_nsec()),
+            ),
+            uid: Some(meta.uid()),
         })
+    }
+
+    pub fn from_scan_row(dev: i64, ino: i64, size_bytes: i64) -> Option<Self> {
+        if dev <= 0 || ino <= 0 {
+            return None;
+        }
+        Some(Self {
+            dev: dev as u64,
+            ino: ino as u64,
+            is_dir: false,
+            size_bytes: if size_bytes >= 0 {
+                Some(size_bytes as u64)
+            } else {
+                None
+            },
+            mtime_ns: None,
+            uid: None,
+        })
+    }
+
+    /// True if `self` matches the live `stat` metadata captured right before deletion.
+    fn matches_stat(&self, st: &rustix::fs::Stat, target_is_dir: bool) -> bool {
+        if st.st_dev != self.dev || st.st_ino != self.ino || target_is_dir != self.is_dir {
+            return false;
+        }
+        if let Some(exp_size) = self.size_bytes {
+            if !target_is_dir && st.st_size.max(0) as u64 != exp_size {
+                return false;
+            }
+        }
+        if let Some(exp_mtime_ns) = self.mtime_ns {
+            let actual_ns = st
+                .st_mtime
+                .saturating_mul(1_000_000_000)
+                .saturating_add(st.st_mtime_nsec as i64);
+            if actual_ns != exp_mtime_ns {
+                return false;
+            }
+        }
+        if let Some(exp_uid) = self.uid {
+            if st.st_uid != exp_uid {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -91,27 +188,94 @@ pub struct DeleteOutcome {
     pub mode: DeleteMode,
 }
 
+/// Centralized safety policy with **no blanket `$HOME` deletion root**.
+/// Every feature supplies its own narrow allowed roots via the helper constructors below,
+/// while the blocklist always runs as a second defense-in-depth guard.
 #[derive(Clone, Debug)]
 pub struct SafetyPolicy {
-    pub allowed_roots: Vec<PathBuf>,
     pub home_dir: PathBuf,
     pub kleenix_data_dir: PathBuf,
 }
 
 impl SafetyPolicy {
     pub fn new(home_dir: PathBuf, kleenix_data_dir: PathBuf) -> Self {
-        let home = canonical_or_raw(&home_dir);
-        let data = canonical_or_raw(&kleenix_data_dir);
-        let allowed_roots = vec![
-            home.clone(),
-            PathBuf::from("/tmp"),
-            PathBuf::from("/var/crash"),
-        ];
         Self {
-            allowed_roots,
-            home_dir: home,
-            kleenix_data_dir: data,
+            home_dir: canonical_or_raw(&home_dir),
+            kleenix_data_dir: canonical_or_raw(&kleenix_data_dir),
         }
+    }
+
+    // ---------- Narrow per-feature allowed roots ----------
+
+    /// Exact cache/Trash roots eligible for handle-relative permanent cleanup (keep root dir).
+    pub fn cleaner_cache_roots(&self) -> Vec<PathBuf> {
+        let h = &self.home_dir;
+        vec![
+            h.join(".local/share/Trash/files"),
+            h.join(".cache/thumbnails"),
+            h.join(".cache/google-chrome"),
+            h.join(".cache/chromium"),
+            h.join(".cache/BraveSoftware"),
+            h.join(".cache/mozilla"),
+            h.join(".cache/pip"),
+            h.join(".npm/_cacache"),
+            h.join(".cache/yarn"),
+            h.join(".local/share/pnpm/store"),
+            h.join(".cache/go-build"),
+            h.join(".cargo/registry/cache"),
+            h.join(".cache/uv"),
+            h.join(".cache/mesa_shader_cache"),
+            h.join(".nv/ComputeCache"),
+        ]
+    }
+
+    /// Exact Hugging Face / PyTorch cache roots in Junk Cleaner (Trash mode, keep root).
+    /// Deliberately excludes `~/.cache/huggingface` root so `token` / `stored_tokens` are untouched.
+    pub fn cleaner_ai_cache_roots(&self) -> Vec<PathBuf> {
+        vec![
+            self.home_dir.join(".cache/huggingface/hub"),
+            self.home_dir.join(".cache/torch"),
+        ]
+    }
+
+    /// Downloads folder eligible for direct installer/archive file Trash cleanup.
+    pub fn cleaner_downloads_root(&self) -> PathBuf {
+        self.home_dir.join("Downloads")
+    }
+
+    /// Shared temp root (`/tmp`), always enforcing `st_uid == current_uid`.
+    pub fn cleaner_tmp_root(&self) -> PathBuf {
+        canonical_or_raw(Path::new("/tmp"))
+    }
+
+    /// Explicit roots eligible for Trash-only deletion from System Explorer.
+    pub fn explorer_trash_roots(&self) -> Vec<PathBuf> {
+        let h = &self.home_dir;
+        vec![
+            h.join("Downloads"),
+            h.join("Videos"),
+            h.join("Music"),
+            h.join("Pictures"),
+            h.join(".cache"),
+        ]
+    }
+
+    /// Explicit roots for Hugging Face hub `models--*` folders (Trash mode).
+    pub fn hf_hub_root(&self) -> PathBuf {
+        self.home_dir.join(".cache/huggingface/hub")
+    }
+
+    /// Explicit roots for standalone local model files (Trash mode).
+    /// Ollama is intentionally excluded because it is managed via `ollama rm`.
+    pub fn standalone_model_roots(&self) -> Vec<PathBuf> {
+        let h = &self.home_dir;
+        vec![
+            h.join(".cache/torch"),
+            h.join(".insightface"),
+            h.join("models"),
+            h.join("Models"),
+            h.join("Downloads"),
+        ]
     }
 
     /// True if `path` contains `..`, is not absolute, or fails basic lexical safety.
@@ -122,7 +286,8 @@ impl SafetyPolicy {
         path.components().any(|c| matches!(c, Component::ParentDir))
     }
 
-    /// Returns true if `path` is strictly protected (OS root, Kleenix data, credentials, browser profiles).
+    /// Second guard: refuses OS roots, Kleenix data dir, exact `$HOME`, credentials,
+    /// Hugging Face tokens, browser/editor profiles, and sensitive basenames.
     pub fn check_not_blocked(&self, path: &Path) -> AppResult<()> {
         if Self::has_traversal(path) {
             return Err(AppError::SafetyBlocked(format!(
@@ -131,12 +296,10 @@ impl SafetyPolicy {
             )));
         }
 
-        // Exact `/`
         if path == Path::new("/") {
             return Err(AppError::SafetyBlocked("Filesystem root '/'".to_string()));
         }
 
-        // System roots
         for root in PROTECTED_SYSTEM_ROOTS {
             let rp = Path::new(root);
             if path == rp || path.starts_with(rp) {
@@ -146,35 +309,33 @@ impl SafetyPolicy {
             }
         }
 
-        // Kleenix internal database / logs
         if path == self.kleenix_data_dir || path.starts_with(&self.kleenix_data_dir) {
             return Err(AppError::SafetyBlocked(
                 "Kleenix internal data directory is protected".to_string(),
             ));
         }
 
-        // Exact home dir itself must never be deleted
         if path == self.home_dir {
             return Err(AppError::SafetyBlocked(
                 "Home directory itself cannot be deleted".to_string(),
             ));
         }
 
-        // Sensitive directories / files inside home
         for rel in BLOCKED_HOME_REL {
             let blocked = self.home_dir.join(rel);
             if path == blocked || path.starts_with(&blocked) {
                 return Err(AppError::SafetyBlocked(format!(
-                    "Protected credential or browser profile path: ~/{rel}"
+                    "Protected credential, token, or profile path: ~/{rel}"
                 )));
             }
         }
 
-        // Sensitive basenames anywhere inside the target path
         for comp in path.components() {
             if let Component::Normal(os_name) = comp {
                 let s = os_name.to_string_lossy();
-                if BLOCKED_BASENAMES.contains(&s.as_ref()) {
+                if BLOCKED_BASENAMES.contains(&s.as_ref())
+                    || (s.starts_with(".env.") && s != ".env.example")
+                {
                     return Err(AppError::SafetyBlocked(format!(
                         "Protected sensitive file name: {s}"
                     )));
@@ -182,7 +343,6 @@ impl SafetyPolicy {
             }
         }
 
-        // Also disallow deleting top-level Desktop/Documents/Pictures/Music/Videos folders directly
         for user_folder in [
             "Desktop",
             "Documents",
@@ -201,10 +361,19 @@ impl SafetyPolicy {
         Ok(())
     }
 
-    /// Returns the matching allowlisted root directory for `path`.
-    pub fn validate_target(&self, path: &Path) -> AppResult<PathBuf> {
+    /// Validates `path` against an explicit list of allowed roots (`allow_exact_root = true`
+    /// only when clearing the *contents* of a cache root directory with `keep_dir_root = true`).
+    pub fn validate_under_roots(
+        &self,
+        path: &Path,
+        allowed_roots: &[PathBuf],
+        allow_exact_root: bool,
+    ) -> AppResult<PathBuf> {
         self.check_not_blocked(path)?;
-        for root in &self.allowed_roots {
+        for root in allowed_roots {
+            if allow_exact_root && path == root {
+                return Ok(root.clone());
+            }
             if path.starts_with(root) && path != root {
                 return Ok(root.clone());
             }
@@ -212,28 +381,159 @@ impl SafetyPolicy {
         Err(AppError::OutsideAllowlist(path.display().to_string()))
     }
 
-    /// Hardened deletion:
-    /// 1. Validates allowlist + blocklist (no `..`, no credentials, no OS paths, no browser profiles).
-    /// 2. Opens parent directory without following symlinks on any segment.
-    /// 3. Re-stats the final entry via `statat(AT_SYMLINK_NOFOLLOW)`.
-    /// 4. Refuses symlinks, mount-point crossings (`st_dev`), and inode mismatches (`st_ino`).
-    /// 5. For `DeleteMode::Trash`, sends to the freedesktop Trash via `trash::delete`.
-    /// 6. For `DeleteMode::Permanent`, unlinks recursively relative to open directory handles (`openat` + `unlinkat`).
-    pub fn safe_delete(
+    /// Validates a target located strictly beneath one exact root (never equal to `root`
+    /// unless `allow_exact_root` is true).
+    pub fn validate_under_root(
         &self,
         path: &Path,
-        expected: Option<FileIdentity>,
+        root: &Path,
+        allow_exact_root: bool,
+    ) -> AppResult<PathBuf> {
+        self.validate_under_roots(path, &[root.to_path_buf()], allow_exact_root)
+    }
+
+    /// Validates a path inside a verified directory (used for strict dev caches and
+    /// Project Graveyard artifacts whose parent/project markers are checked by the caller).
+    /// Always checks blocklist and requires `path` to be strictly inside `anchor_dir`.
+    pub fn validate_scoped_artifact(&self, path: &Path, anchor_dir: &Path) -> AppResult<PathBuf> {
+        self.check_not_blocked(path)?;
+        if !anchor_dir.is_absolute() || Self::has_traversal(anchor_dir) {
+            return Err(AppError::OutsideAllowlist(anchor_dir.display().to_string()));
+        }
+        if !path.starts_with(anchor_dir) || path == anchor_dir {
+            return Err(AppError::OutsideAllowlist(path.display().to_string()));
+        }
+        // Extra guard: never delete inside global tool installs or editor extension directories
+        if let Ok(rel) = path.strip_prefix(&self.home_dir) {
+            if let Some(Component::Normal(first)) = rel.components().next() {
+                let first_s = first.to_string_lossy();
+                if GLOBAL_OR_EDITOR_SKIP_DIRS.contains(&first_s.as_ref()) {
+                    return Err(AppError::SafetyBlocked(format!(
+                        "Global install or editor directory '~/{first_s}' is protected"
+                    )));
+                }
+            }
+        }
+        Ok(anchor_dir.to_path_buf())
+    }
+
+    /// Hardened deletion relative to an explicit feature `allowed_root`:
+    /// 1. Checks blocklist (OS roots, Kleenix data, credentials, HF tokens, browser/editor profiles).
+    /// 2. Checks `path` is inside `allowed_root` (or equal only when `keep_dir_root == true`).
+    /// 3. Opens `allowed_root` and every parent segment without following symlinks (`O_NOFOLLOW`).
+    /// 4. Re-stats the target via `statat(AT_SYMLINK_NOFOLLOW)`.
+    /// 5. Refuses symlinks, mount-point crossings (`st_dev`), UID mismatches (`require_uid`),
+    ///    and identity changes (`st_dev`, `st_ino`, `is_dir`, `size`, `mtime_ns`).
+    /// 6. For `DeleteMode::Trash`: delegates to `trash::delete(path)`.
+    ///    **Known residual race:** the `trash` crate accepts a path rather than a directory fd,
+    ///    leaving a brief TOCTOU window between the `statat(AT_SYMLINK_NOFOLLOW)` check above and
+    ///    `trash::delete(path)`. Do not replace with a custom Trash implementation without explicit approval.
+    /// 7. For `DeleteMode::Permanent`: unlinks recursively relative to open directory handles (`openat` + `unlinkat`).
+    pub fn safe_delete_under(
+        &self,
+        path: &Path,
+        allowed_root: &Path,
+        expected: FileIdentity,
         mode: DeleteMode,
         keep_dir_root: bool,
+        require_uid: Option<u32>,
     ) -> AppResult<DeleteOutcome> {
-        let allowed_root = self.validate_target(path)?;
+        self.check_not_blocked(path)?;
+        let exact_ok = keep_dir_root;
+        if !(path.starts_with(allowed_root) && (exact_ok || path != allowed_root)) {
+            return Err(AppError::OutsideAllowlist(path.display().to_string()));
+        }
+
         let root_meta =
-            std::fs::symlink_metadata(&allowed_root).map_err(|e| map_io_err(e, &allowed_root))?;
+            std::fs::symlink_metadata(allowed_root).map_err(|e| map_io_err(e, allowed_root))?;
+        if root_meta.file_type().is_symlink() {
+            return Err(AppError::SymlinkRefused(allowed_root.display().to_string()));
+        }
         let root_dev = root_meta.dev();
 
-        // Walk from allowed_root down to parent without following symlinks
+        // Special case: clearing contents of an exact cache root directory (`keep_dir_root = true`)
+        if path == allowed_root {
+            if !keep_dir_root {
+                return Err(AppError::OutsideAllowlist(path.display().to_string()));
+            }
+            let dir_fd = open_dir_nofollow(None, allowed_root.as_os_str())
+                .map_err(|e| map_rustix_err(e, allowed_root))?;
+            let root_stat = rustix::fs::fstat(&dir_fd).map_err(|e| map_rustix_err(e, path))?;
+            if root_stat.st_dev != root_dev || !is_dir_mode(root_stat.st_mode) {
+                return Err(AppError::ItemChanged(path.display().to_string()));
+            }
+            if let Some(uid) = require_uid {
+                if root_stat.st_uid != uid {
+                    return Err(AppError::PermissionDenied(path.display().to_string()));
+                }
+            }
+            if !expected.matches_stat(&root_stat, true) {
+                return Err(AppError::ItemChanged(path.display().to_string()));
+            }
+
+            return match mode {
+                DeleteMode::Trash => {
+                    // Trash each direct child entry instead of removing the cache root itself
+                    let names =
+                        collect_entry_names(&dir_fd).map_err(|e| map_rustix_err(e, path))?;
+                    let mut bytes = 0u64;
+                    let mut entries = 0u64;
+                    for raw_name in names {
+                        let os_name = os_str_from_bytes(&raw_name);
+                        let child_path = allowed_root.join(os_name);
+                        if self.check_not_blocked(&child_path).is_err() {
+                            continue;
+                        }
+                        let st = match statat(&dir_fd, os_name, AtFlags::SYMLINK_NOFOLLOW) {
+                            Ok(s) => s,
+                            Err(rustix::io::Errno::NOENT) => continue,
+                            Err(e) => return Err(map_rustix_err(e, &child_path)),
+                        };
+                        if is_symlink_mode(st.st_mode) || st.st_dev != root_dev {
+                            continue;
+                        }
+                        if let Some(uid) = require_uid {
+                            if st.st_uid != uid {
+                                continue;
+                            }
+                        }
+                        let (b, c) = if is_dir_mode(st.st_mode) {
+                            measure_dir_at(&dir_fd, os_name, root_dev).unwrap_or((0, 0))
+                        } else {
+                            (allocated_bytes(st.st_blocks, st.st_size), 1)
+                        };
+                        // Known residual race: trash::delete takes a path, not a dirfd.
+                        trash::delete(&child_path).map_err(|e| {
+                            AppError::InvalidInput(format!(
+                                "Could not move '{}' to Trash: {e}",
+                                child_path.display()
+                            ))
+                        })?;
+                        bytes = bytes.saturating_add(b);
+                        entries = entries.saturating_add(c);
+                    }
+                    Ok(DeleteOutcome {
+                        path: path.display().to_string(),
+                        bytes_freed: bytes,
+                        entries_removed: entries,
+                        mode,
+                    })
+                }
+                DeleteMode::Permanent => {
+                    let (bytes, entries) = remove_dir_contents_at(&dir_fd, root_dev, path)?;
+                    Ok(DeleteOutcome {
+                        path: path.display().to_string(),
+                        bytes_freed: bytes,
+                        entries_removed: entries,
+                        mode,
+                    })
+                }
+            };
+        }
+
+        // Walk from allowed_root down to parent without following symlinks on any segment
         let rel = path
-            .strip_prefix(&allowed_root)
+            .strip_prefix(allowed_root)
             .map_err(|_| AppError::OutsideAllowlist(path.display().to_string()))?;
         let mut comps: Vec<&std::ffi::OsStr> = rel
             .components()
@@ -247,9 +547,9 @@ impl SafetyPolicy {
         };
 
         let mut dir_fd = open_dir_nofollow(None, allowed_root.as_os_str())
-            .map_err(|e| map_rustix_err(e, &allowed_root))?;
+            .map_err(|e| map_rustix_err(e, allowed_root))?;
 
-        let mut cur_path = allowed_root.clone();
+        let mut cur_path = allowed_root.to_path_buf();
         for seg in comps {
             cur_path.push(seg);
             let seg_stat = statat(&dir_fd, seg, AtFlags::SYMLINK_NOFOLLOW)
@@ -273,19 +573,18 @@ impl SafetyPolicy {
         if target_stat.st_dev != root_dev {
             return Err(AppError::MountBoundary(path.display().to_string()));
         }
-        let target_is_dir = is_dir_mode(target_stat.st_mode);
-        if let Some(exp) = expected {
-            if target_stat.st_dev != exp.dev
-                || target_stat.st_ino != exp.ino
-                || target_is_dir != exp.is_dir
-            {
-                return Err(AppError::ItemChanged(path.display().to_string()));
+        if let Some(uid) = require_uid {
+            if target_stat.st_uid != uid {
+                return Err(AppError::PermissionDenied(path.display().to_string()));
             }
+        }
+        let target_is_dir = is_dir_mode(target_stat.st_mode);
+        if !expected.matches_stat(&target_stat, target_is_dir) {
+            return Err(AppError::ItemChanged(path.display().to_string()));
         }
 
         match mode {
             DeleteMode::Trash => {
-                // Measure allocated bytes before moving to Trash
                 let (bytes, entries) = if target_is_dir {
                     measure_dir_at(&dir_fd, target_name, root_dev).unwrap_or((0, 0))
                 } else {
@@ -294,6 +593,8 @@ impl SafetyPolicy {
                         1,
                     )
                 };
+                // Known residual race: the `trash` crate takes a path instead of a directory fd,
+                // so a brief TOCTOU window exists after the `statat(AT_SYMLINK_NOFOLLOW)` check.
                 trash::delete(path).map_err(|e| {
                     AppError::InvalidInput(format!(
                         "Could not move '{}' to Trash: {e}",
@@ -316,8 +617,11 @@ impl SafetyPolicy {
                     if !keep_dir_root {
                         unlinkat(&dir_fd, target_name, AtFlags::REMOVEDIR)
                             .map_err(|e| map_rustix_err(e, path))?;
-                        bytes += allocated_bytes(target_stat.st_blocks, target_stat.st_size);
-                        entries += 1;
+                        bytes = bytes.saturating_add(allocated_bytes(
+                            target_stat.st_blocks,
+                            target_stat.st_size,
+                        ));
+                        entries = entries.saturating_add(1);
                     }
                     Ok(DeleteOutcome {
                         path: path.display().to_string(),
@@ -430,16 +734,15 @@ fn remove_dir_contents_at(
             Err(e) => return Err(map_rustix_err(e, &child_path)),
         };
 
-        // Never cross mount points
         if st.st_dev != root_dev {
             return Err(AppError::MountBoundary(child_path.display().to_string()));
         }
 
-        // For symlinks inside a directory we are removing: unlink ONLY the link itself, never follow!
+        // Unlink ONLY the symlink itself; never follow it.
         if is_symlink_mode(st.st_mode) {
             unlinkat(dir_fd, os_name, AtFlags::empty())
                 .map_err(|e| map_rustix_err(e, &child_path))?;
-            entries_removed += 1;
+            entries_removed = entries_removed.saturating_add(1);
             continue;
         }
 
@@ -450,13 +753,15 @@ fn remove_dir_contents_at(
             drop(sub_fd);
             unlinkat(dir_fd, os_name, AtFlags::REMOVEDIR)
                 .map_err(|e| map_rustix_err(e, &child_path))?;
-            bytes_freed += b + allocated_bytes(st.st_blocks, st.st_size);
-            entries_removed += c + 1;
+            bytes_freed = bytes_freed
+                .saturating_add(b)
+                .saturating_add(allocated_bytes(st.st_blocks, st.st_size));
+            entries_removed = entries_removed.saturating_add(c).saturating_add(1);
         } else {
             unlinkat(dir_fd, os_name, AtFlags::empty())
                 .map_err(|e| map_rustix_err(e, &child_path))?;
-            bytes_freed += allocated_bytes(st.st_blocks, st.st_size);
-            entries_removed += 1;
+            bytes_freed = bytes_freed.saturating_add(allocated_bytes(st.st_blocks, st.st_size));
+            entries_removed = entries_removed.saturating_add(1);
         }
     }
 
@@ -492,8 +797,8 @@ fn measure_dir_at(
                     stack.push(sub);
                 }
             } else if seen_inodes.insert((st.st_dev, st.st_ino)) {
-                bytes += allocated_bytes(st.st_blocks, st.st_size);
-                count += 1;
+                bytes = bytes.saturating_add(allocated_bytes(st.st_blocks, st.st_size));
+                count = count.saturating_add(1);
             }
         }
     }
@@ -534,44 +839,118 @@ mod tests {
     }
 
     #[test]
-    fn blocks_sensitive_dirs_and_profiles() {
+    fn blocks_sensitive_dirs_tokens_and_env_files() {
         let (home, _data, policy) = test_policy();
-        assert!(policy.validate_target(Path::new("/etc/passwd")).is_err());
-        assert!(policy.validate_target(Path::new("/usr/bin/bash")).is_err());
-        assert!(policy.validate_target(Path::new("/")).is_err());
-        assert!(policy.validate_target(home.path()).is_err());
+        let roots = policy.explorer_trash_roots();
+        assert!(policy.check_not_blocked(Path::new("/etc/passwd")).is_err());
         assert!(policy
-            .validate_target(&home.path().join(".ssh/id_rsa"))
+            .check_not_blocked(Path::new("/usr/bin/bash"))
+            .is_err());
+        assert!(policy.check_not_blocked(Path::new("/")).is_err());
+        assert!(policy.check_not_blocked(home.path()).is_err());
+        assert!(policy
+            .check_not_blocked(&home.path().join(".ssh/id_rsa"))
             .is_err());
         assert!(policy
-            .validate_target(&home.path().join(".gnupg/private-keys-v1.d"))
+            .check_not_blocked(&home.path().join(".gnupg/private-keys-v1.d"))
             .is_err());
         assert!(policy
-            .validate_target(&home.path().join(".local/share/keyrings/login.keyring"))
+            .check_not_blocked(&home.path().join(".local/share/keyrings/login.keyring"))
             .is_err());
         assert!(policy
-            .validate_target(&home.path().join(".config/google-chrome/Default"))
+            .check_not_blocked(&home.path().join(".config/google-chrome/Default"))
             .is_err());
         assert!(policy
-            .validate_target(&home.path().join(".mozilla/firefox/abc.default/logins.json"))
+            .check_not_blocked(&home.path().join(".config/gcloud/credentials.db"))
             .is_err());
         assert!(policy
-            .validate_target(&home.path().join("Downloads/Cookies"))
+            .check_not_blocked(&home.path().join(".config/gh/hosts.yml"))
             .is_err());
         assert!(policy
-            .validate_target(&home.path().join("Downloads"))
+            .check_not_blocked(&home.path().join(".config/Cursor/User/settings.json"))
             .is_err());
         assert!(policy
-            .validate_target(&home.path().join("foo/../bar"))
+            .check_not_blocked(&home.path().join(".cargo/credentials.toml"))
             .is_err());
-        assert!(policy.validate_target(Path::new("relative/file")).is_err());
+        assert!(policy
+            .check_not_blocked(&home.path().join(".npmrc"))
+            .is_err());
+        assert!(policy
+            .check_not_blocked(&home.path().join(".pypirc"))
+            .is_err());
+        assert!(policy
+            .check_not_blocked(&home.path().join(".cache/huggingface/token"))
+            .is_err());
+        assert!(policy
+            .check_not_blocked(&home.path().join(".cache/huggingface/stored_tokens"))
+            .is_err());
+        assert!(policy
+            .check_not_blocked(&home.path().join("Downloads/.env"))
+            .is_err());
+        assert!(policy
+            .check_not_blocked(&home.path().join("Downloads/.env.production"))
+            .is_err());
+        // `.env.example` is allowed by blocklist
+        assert!(policy
+            .validate_under_roots(&home.path().join("Downloads/.env.example"), &roots, false)
+            .is_ok());
+        // Documents and Desktop are NOT in explorer_trash_roots (no blanket $HOME!)
+        assert!(policy
+            .validate_under_roots(&home.path().join("Documents/notes.txt"), &roots, false)
+            .is_err());
+        assert!(policy
+            .validate_under_roots(&home.path().join("Desktop/todo.txt"), &roots, false)
+            .is_err());
+        assert!(policy
+            .validate_under_roots(&home.path().join("Downloads/foo/../bar"), &roots, false)
+            .is_err());
+        assert!(policy
+            .validate_under_roots(Path::new("relative/file"), &roots, false)
+            .is_err());
+    }
+
+    #[test]
+    fn hf_tokens_blocked_even_under_cache_root() {
+        let (home, _data, policy) = test_policy();
+        let hf_root = policy.hf_hub_root();
+        let token = home.path().join(".cache/huggingface/token");
+        let stored = home.path().join(".cache/huggingface/stored_tokens");
+        assert!(policy.validate_under_root(&token, &hf_root, false).is_err());
+        assert!(policy
+            .validate_under_root(&stored, &hf_root, false)
+            .is_err());
+        assert!(policy
+            .validate_under_roots(&token, &policy.explorer_trash_roots(), false)
+            .is_err());
+        assert!(policy
+            .validate_under_roots(&stored, &policy.explorer_trash_roots(), false)
+            .is_err());
+    }
+
+    #[test]
+    fn scoped_artifact_blocks_global_installs_and_editor_extensions() {
+        let (home, _data, policy) = test_policy();
+        let global_nm = home
+            .path()
+            .join(".nvm/versions/node/v22/lib/node_modules/pkg");
+        let ext_nm = home.path().join(".vscode/extensions/foo/node_modules");
+        assert!(policy
+            .validate_scoped_artifact(&global_nm, &home.path().join(".nvm"))
+            .is_err());
+        assert!(policy
+            .validate_scoped_artifact(&ext_nm, &home.path().join(".vscode"))
+            .is_err());
+        let proj = home.path().join("projects/demo");
+        assert!(policy
+            .validate_scoped_artifact(&proj.join("node_modules"), &proj)
+            .is_ok());
     }
 
     #[test]
     fn blocks_kleenix_data_dir() {
         let (_home, data, policy) = test_policy();
         assert!(policy
-            .validate_target(&data.path().join("kleenix.db"))
+            .check_not_blocked(&data.path().join("kleenix.db"))
             .is_err());
     }
 
@@ -582,10 +961,21 @@ mod tests {
         let secret = outside.path().join("important.txt");
         std::fs::write(&secret, b"do not delete").unwrap();
 
-        let link = home.path().join("cache_link");
+        let root = home.path().join("cache");
+        std::fs::create_dir(&root).unwrap();
+        let link = root.join("cache_link");
         symlink(&secret, &link).unwrap();
 
-        let res = policy.safe_delete(&link, None, DeleteMode::Permanent, false);
+        let fake_id = FileIdentity {
+            dev: 1,
+            ino: 1,
+            is_dir: false,
+            size_bytes: None,
+            mtime_ns: None,
+            uid: None,
+        };
+        let res =
+            policy.safe_delete_under(&link, &root, fake_id, DeleteMode::Permanent, false, None);
         assert!(matches!(res, Err(AppError::SymlinkRefused(_))));
         assert!(secret.exists(), "target of symlink must never be deleted");
     }
@@ -604,7 +994,7 @@ mod tests {
 
         let id = FileIdentity::from_path_nofollow(&dir).unwrap();
         let outcome = policy
-            .safe_delete(&dir, Some(id), DeleteMode::Permanent, true)
+            .safe_delete_under(&dir, &dir, id, DeleteMode::Permanent, true, None)
             .unwrap();
         assert!(outcome.entries_removed >= 2);
         assert!(dir.exists(), "keep_dir_root preserves cache dir itself");
@@ -615,34 +1005,75 @@ mod tests {
     }
 
     #[test]
-    fn refuses_toctou_inode_swap() {
+    fn refuses_toctou_inode_and_size_swap() {
         let (home, _data, policy) = test_policy();
-        let target = home.path().join("cache.tmp");
+        let root = home.path().join("Downloads");
+        std::fs::create_dir(&root).unwrap();
+        let target = root.join("cache.tmp");
         std::fs::write(&target, b"original").unwrap();
         let scanned_id = FileIdentity::from_path_nofollow(&target).unwrap();
 
-        // Create replacement while original still exists so it gets a guaranteed distinct inode,
-        // then atomically swap it into place with rename().
-        let replacement = home.path().join("replacement.tmp");
+        let replacement = root.join("replacement.tmp");
         std::fs::write(&replacement, b"replacement").unwrap();
         std::fs::rename(&replacement, &target).unwrap();
 
-        let res = policy.safe_delete(&target, Some(scanned_id), DeleteMode::Permanent, false);
+        let res = policy.safe_delete_under(
+            &target,
+            &root,
+            scanned_id,
+            DeleteMode::Permanent,
+            false,
+            None,
+        );
         assert!(matches!(res, Err(AppError::ItemChanged(_))));
         assert!(target.exists(), "swapped file must not be deleted");
+
+        // Same inode modified in place (size/mtime mismatch) must also be refused
+        let fresh = root.join("inplace.tmp");
+        std::fs::write(&fresh, b"abc").unwrap();
+        let fresh_id = FileIdentity::from_path_nofollow(&fresh).unwrap();
+        std::fs::write(&fresh, b"abcdef").unwrap();
+        let res2 =
+            policy.safe_delete_under(&fresh, &root, fresh_id, DeleteMode::Permanent, false, None);
+        assert!(matches!(res2, Err(AppError::ItemChanged(_))));
+        assert!(fresh.exists(), "modified file must not be deleted");
+    }
+
+    #[test]
+    fn enforces_require_uid_guard() {
+        let (home, _data, policy) = test_policy();
+        let root = home.path().join("shared");
+        std::fs::create_dir(&root).unwrap();
+        let target = root.join("mine.tmp");
+        std::fs::write(&target, b"data").unwrap();
+        let id = FileIdentity::from_path_nofollow(&target).unwrap();
+        let wrong_uid = id.uid.unwrap_or(0).wrapping_add(1);
+        let res = policy.safe_delete_under(
+            &target,
+            &root,
+            id,
+            DeleteMode::Permanent,
+            false,
+            Some(wrong_uid),
+        );
+        assert!(matches!(res, Err(AppError::PermissionDenied(_))));
+        assert!(target.exists());
     }
 
     #[test]
     fn handles_non_utf8_and_weird_filenames() {
         let (home, _data, policy) = test_policy();
-        let dir = home.path().join("weird 'dir\" with\nnewline");
+        let root = home.path().join("cache");
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.join("weird 'dir\" with\nnewline");
         std::fs::create_dir(&dir).unwrap();
         let odd_name = OsString::from_vec(vec![b'a', b' ', 0xff, 0xfe, b'.', b't', b'm', b'p']);
         let odd_file = dir.join(odd_name);
         std::fs::write(&odd_file, b"bytes").unwrap();
 
+        let id = FileIdentity::from_path_nofollow(&dir).unwrap();
         let outcome = policy
-            .safe_delete(&dir, None, DeleteMode::Permanent, false)
+            .safe_delete_under(&dir, &root, id, DeleteMode::Permanent, false, None)
             .unwrap();
         assert!(outcome.entries_removed >= 2);
         assert!(!dir.exists());

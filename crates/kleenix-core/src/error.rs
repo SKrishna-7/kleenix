@@ -11,8 +11,17 @@ pub enum AppError {
     #[error("Item not found in the current scan. Please re-scan and try again.")]
     UnknownItemId,
 
-    #[error("Item changed on disk since the last scan ({0}). Re-scan before deleting.")]
+    #[error("Item changed on disk since the last scan or preview ({0}). Re-scan before deleting.")]
     ItemChanged(String),
+
+    #[error("Please run a preview before confirming deletion.")]
+    PreviewRequired,
+
+    #[error("Item was not part of the approved preview. Please preview again.")]
+    PreviewMismatch,
+
+    #[error("Refused to delete folder containing git-tracked files: {0}")]
+    GitTrackedFiles(String),
 
     #[error("Refused to follow symbolic link: {0}")]
     SymlinkRefused(String),
