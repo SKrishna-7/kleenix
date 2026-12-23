@@ -461,6 +461,77 @@
       text-underline-offset: 2px;
     }
 
+    /* Screenshots */
+    .shot-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 20px;
+    }
+
+    .shot-head .sec-head { margin-bottom: 0; }
+
+    .shot-tabs {
+      display: inline-flex;
+      padding: 3px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      gap: 2px;
+    }
+
+    .shot-tab {
+      font-family: var(--sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 5px 12px;
+      border-radius: 5px;
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .shot-tab:hover { color: var(--text); }
+    .shot-tab[aria-selected='true'] {
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+    }
+
+    .shot-frame {
+      margin: 0;
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      overflow: hidden;
+      background: #0d111a;
+      box-shadow: 0 20px 50px -24px rgba(0, 0, 0, 0.55);
+    }
+
+    .shot-frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    .shot-frame img[hidden] { display: none; }
+
+    .shot-cap {
+      padding: 10px 14px;
+      border-top: 1px solid var(--border);
+      background: var(--surface);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
     /* Install grid */
     .install-grid {
       display: grid;
@@ -710,6 +781,40 @@
         </aside>
       </div>
     </div>
+
+    <!-- App Screenshots -->
+    <section id="screenshots">
+      <div class="wrap">
+        <div class="shot-head">
+          <div class="sec-head">
+            <div class="sec-label">Interface</div>
+            <h2>One window. Zero clutter.</h2>
+          </div>
+          <div class="shot-tabs" role="tablist" aria-label="App screenshots">
+            <button class="shot-tab" role="tab" type="button" aria-selected="true" data-shot="overview">Overview</button>
+            <button class="shot-tab" role="tab" type="button" aria-selected="false" data-shot="explorer">System Storage</button>
+          </div>
+        </div>
+
+        <figure class="shot-frame">
+          <img
+            src="assets/overview.png"
+            alt="Kleenix System and Storage Overview showing live RAM, CPU, storage usage, and honest GPU metrics"
+            data-shot-img="overview"
+          />
+          <img
+            src="assets/explorer.png"
+            alt="Kleenix System Storage and All Files scanner view"
+            data-shot-img="explorer"
+            hidden
+          />
+          <figcaption class="shot-cap">
+            <span id="shotCapText">System &amp; Storage Overview &mdash; live RAM, CPU, disk usage, and honest GPU readouts</span>
+            <span>Ubuntu x86_64 &middot; dark theme</span>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
 
     <!-- Features -->
     <section id="features">
@@ -1004,6 +1109,24 @@ npx tauri build --bundles deb</pre>
             btn.textContent = 'Copied';
             setTimeout(() => { btn.textContent = prev; }, 1400);
           }).catch(() => {});
+        });
+      });
+
+      const shotCaptions = {
+        overview: 'System & Storage Overview — live RAM, CPU, disk usage, and honest GPU readouts',
+        explorer: 'System Storage & All Files — full-system scanner, file browser, duplicate finder, and Time Machine',
+      };
+      const shotCapText = document.getElementById('shotCapText');
+      document.querySelectorAll('.shot-tab').forEach((tab) => {
+        tab.addEventListener('click', () => {
+          const key = tab.dataset.shot;
+          document.querySelectorAll('.shot-tab').forEach((t) => {
+            t.setAttribute('aria-selected', t === tab ? 'true' : 'false');
+          });
+          document.querySelectorAll('[data-shot-img]').forEach((img) => {
+            img.hidden = img.dataset.shotImg !== key;
+          });
+          if (shotCapText && shotCaptions[key]) shotCapText.textContent = shotCaptions[key];
         });
       });
     })();
