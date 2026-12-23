@@ -63,6 +63,18 @@ sudo apt install ./Kleenix_2.0.0_amd64.deb
 
 Launch from your application menu (`Kleenix`) or run `kleenix`.
 
+### Troubleshooting: Blank Window / High CPU on Launch
+
+On some **Zorin OS 18.x / Ubuntu 24.04** systems running `libwebkit2gtk-4.1-0 2.52.x`, a stale or corrupted font cache can lock `WebKitWebProcess` at ~100% CPU with a blank window. Rebuild the user font cache (safe — does not delete your fonts):
+
+```bash
+pkill -f kleenix
+pkill -f '[W]ebKitWebProcess'
+rm -rf ~/.cache/fontconfig
+fc-cache -fv | tail -n 10
+kleenix
+```
+
 ### Build from Source
 
 Prerequisites (Ubuntu/Debian):
